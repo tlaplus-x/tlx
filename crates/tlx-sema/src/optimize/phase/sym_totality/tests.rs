@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tlx_front::cfg::{parse_cfg, Config};
 
 use super::const_info::{collect_raw_const_info, SubstAcyclicity, MAX_SUBST_DEPTH};
-use super::{collect_const_info, ConstInfo, Shape, TotalityChecker};
-use crate::hir::{ConstId, Expr, ExprKind, OpRef, RootSymbol};
+use super::{collect_const_info, CheckEnv, ConstInfo, InitEvalPlan, Shape, TotalityChecker, MAX_STEPS};
+use crate::hir::{ConstId, Expr, ExprKind, OpRef, RootSymbol, Span, VarId};
 use crate::optimize::phase::equiv_sym::validate_typed_groups;
 use crate::optimize::phase::sym_norm::SymNormalizer;
 use crate::optimize::phase::{CheckSpec, SymGroup};
@@ -153,7 +153,13 @@ fn subst_acyclicity_charges_cached_dep_merges_and_cached_height_edges() {
     assert!(shared_accepted < 5, "cached height edges on shared D0 must consume budget (accepted {shared_accepted}/15)");
 }
 
-fn build_totality_checker(name: &str, tla: &str, cfg_src: &str, typed_groups: &[SymGroup]) -> (Vec<Shape>, bool) {
+fn with_totality_fixture<R>(
+    name: &str,
+    tla: &str,
+    cfg_src: &str,
+    typed_groups: &[SymGroup],
+    f: impl FnOnce(&TotalityChecker<'_>, &Program, &mut SymNormalizer<'_>, &Expr, &Expr, &Expr) -> R,
+) -> R {
     let dir = tlx_testkit::TempDir::with_spec(name, tla, cfg_src);
     let mut program = Program::load(&dir.join(format!("{name}.tla")), &[]).unwrap();
     program.resolve_all_root();
@@ -173,8 +179,14 @@ fn build_totality_checker(name: &str, tla: &str, cfg_src: &str, typed_groups: &[
     let const_info = collect_const_info(&program, &cfg);
     let checker =
         TotalityChecker::with_const_info_and_rec_ops(&program, &groups, &all_keys, const_info, &init, &next, None, norm.rec_ops.clone());
-    let ok = checker.check_all_with_spec(&init, &next, CheckSpec::invariants_only(&[inv]), &[]);
-    (checker.var_shapes().to_vec(), ok)
+    f(&checker, &program, &mut norm, &init, &next, &inv)
+}
+
+fn build_totality_checker(name: &str, tla: &str, cfg_src: &str, typed_groups: &[SymGroup]) -> (Vec<Shape>, bool) {
+    with_totality_fixture(name, tla, cfg_src, typed_groups, |checker, _, _, init, next, inv| {
+        let ok = checker.check_all_with_spec(init, next, CheckSpec::invariants_only(std::slice::from_ref(inv)), &[]);
+        (checker.var_shapes().to_vec(), ok)
+    })
 }
 
 #[test]
@@ -684,4 +696,333 @@ Inv == chosen \in 0..2
         let (_, bad) = build_totality_checker("UnionGuardUnit", &make_spec(guard, dom, primed), cfg, &groups);
         assert!(!bad, "negative soundness mutation `{label}` must be rejected");
     }
+}
+
+fn var_id_of(program: &Program, name: &str) -> VarId {
+    let idx = program.vars.iter().position(|v| v.name.as_ref() == name).unwrap_or_else(|| panic!("missing var {name}"));
+    VarId(idx as u32)
+}
+
+fn normalize_def(program: &Program, norm: &mut SymNormalizer<'_>, name: &str, with_current: bool) -> Expr {
+    let Some(RootSymbol::Def(id)) = program.lookup_resolved_root(name) else {
+        panic!("missing def {name}");
+    };
+    let call = Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, program.defs[id.idx()].span);
+    if with_current {
+        norm.normalize_with_current_state(&call).unwrap_or_else(|| panic!("normalize {name}"))
+    } else {
+        norm.normalize(&call).unwrap_or_else(|| panic!("normalize {name}"))
+    }
+}
+
+const ACTION_JOIN_FIXTURE_CFG: &str = "CONSTANTS\n  Proc = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+#[test]
+fn action_branch_join_init_or_and_case_semantics() {
+    let tla = r#"---- MODULE ActionJoinInit ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES x, y, z, p
+Init == x = 0 /\ y = 0 /\ z = 0 /\ p \in Proc
+Next == x' \in 0..2 /\ y' \in 0..3 /\ z' \in 0..1 /\ p' \in Proc
+Inv == x \in 0..2 /\ y \in 0..3 /\ z \in 0..1 /\ p \in Proc
+ArmFull == x = 0 /\ y = 0 /\ z = 0 /\ p \in Proc /\ (x = 0 \/ p \in Proc)
+ArmMid == x = 1 /\ z = 1 /\ (x = 1 \/ x = 2) /\ y = 1 /\ p \in Proc
+ArmPartial == x = 2 /\ y = 2 /\ z = 1
+InitOr2 == ArmFull \/ (x = 1 /\ y = 1)
+InitOr3 == ArmFull \/ ArmMid \/ ArmPartial
+InitCase2 == CASE TRUE -> ArmFull [] OTHER -> (x = 1 /\ y = 1)
+InitCase3 == CASE TRUE -> ArmFull [] FALSE -> ArmMid [] OTHER -> ArmPartial
+InitOrUnreachFirst == (x = 0 /\ 0 = 1) \/ (x = 1 /\ y = 1 /\ z = 0)
+InitOrUnreachLast == (x = 1 /\ y = 1 /\ z = 0) \/ (x = 0 /\ 0 = 1)
+InitOrUnreachAll == (x = 0 /\ 0 = 1) \/ (x = 1 /\ y = 1 /\ 1 = 2) \/ (z = 0 /\ 2 = 3)
+InitCaseUnreachFirst == CASE TRUE -> (x = 0 /\ 0 = 1) [] OTHER -> (x = 1 /\ y = 1 /\ z = 0)
+InitCaseUnreachLast == CASE TRUE -> (x = 1 /\ y = 1 /\ z = 0) [] OTHER -> (x = 0 /\ 0 = 1)
+InitCaseUnreachAll == CASE TRUE -> (x = 0 /\ 0 = 1) [] FALSE -> (x = 1 /\ y = 1 /\ 1 = 2) [] OTHER -> (z = 0 /\ 2 = 3)
+InitCaseNoOther == CASE TRUE -> (x = 0 /\ y = 0)
+====
+"#;
+    let groups = [SymGroup::model(vec!["p1".into(), "p2".into()])];
+    with_totality_fixture("ActionJoinInit", tla, ACTION_JOIN_FIXTURE_CFG, &groups, |checker, program, norm, _, _, _| {
+        let [x, y, z, p] = ["x", "y", "z", "p"].map(|n| var_id_of(program, n));
+        let run_init = |expr: &Expr, mut env: CheckEnv, mut targets: BTreeSet<VarId>| {
+            let mut plan = InitEvalPlan::ActionLeaf;
+            let mut steps = MAX_STEPS;
+            let ok = checker.check_action_formula(expr, false, &mut env, &mut targets, Some(&mut plan), &mut steps);
+            (ok, env, targets, plan)
+        };
+
+        let leaf = || InitEvalPlan::ActionLeaf;
+        let full_plan = InitEvalPlan::And(vec![leaf(), leaf(), leaf(), leaf(), InitEvalPlan::Predicate]);
+        let mid_plan = InitEvalPlan::And(vec![leaf(), leaf(), InitEvalPlan::Or(vec![leaf(), leaf()]), leaf(), leaf()]);
+        let partial_plan = InitEvalPlan::And(vec![leaf(), leaf(), leaf()]);
+        let xy_plan = InitEvalPlan::And(vec![leaf(), leaf()]);
+
+        // 2-arm and 3-arm Or / Case preserve exact targets union, definite-binding intersection, and InitEvalPlan order.
+        let (ok, env, targets, plan) =
+            run_init(&normalize_def(program, norm, "InitOr2", false), CheckEnv::with_var_tracking(false), BTreeSet::new());
+        assert!(ok);
+        assert!(!env.unreachable);
+        assert_eq!(targets, BTreeSet::from([x, y, z, p]));
+        assert_eq!(env.bound_vars, Some((false, BTreeSet::from([x, y]))));
+        assert_eq!(plan, InitEvalPlan::Or(vec![full_plan.clone(), xy_plan.clone()]));
+
+        let (ok, env, targets, plan) =
+            run_init(&normalize_def(program, norm, "InitOr3", false), CheckEnv::with_var_tracking(false), BTreeSet::new());
+        assert!(ok);
+        assert!(!env.unreachable);
+        assert_eq!(targets, BTreeSet::from([x, y, z, p]));
+        assert_eq!(env.bound_vars, Some((false, BTreeSet::from([x, y, z]))));
+        assert_eq!(plan, InitEvalPlan::Or(vec![full_plan.clone(), mid_plan.clone(), partial_plan.clone()]));
+
+        let (ok, env, targets, plan) =
+            run_init(&normalize_def(program, norm, "InitCase2", false), CheckEnv::with_var_tracking(false), BTreeSet::new());
+        assert!(ok);
+        assert!(!env.unreachable);
+        assert_eq!(targets, BTreeSet::from([x, y, z, p]));
+        assert_eq!(env.bound_vars, Some((false, BTreeSet::from([x, y]))));
+        assert_eq!(plan, InitEvalPlan::Case { arms: vec![full_plan.clone()], other: Box::new(xy_plan) });
+
+        let (ok, env, targets, plan) =
+            run_init(&normalize_def(program, norm, "InitCase3", false), CheckEnv::with_var_tracking(false), BTreeSet::new());
+        assert!(ok);
+        assert!(!env.unreachable);
+        assert_eq!(targets, BTreeSet::from([x, y, z, p]));
+        assert_eq!(env.bound_vars, Some((false, BTreeSet::from([x, y, z]))));
+        assert_eq!(plan, InitEvalPlan::Case { arms: vec![full_plan, mid_plan], other: Box::new(partial_plan) });
+
+        // In Init, unreachable arms STILL participate in definite-binding intersection (first or last).
+        for def_name in ["InitOrUnreachFirst", "InitOrUnreachLast", "InitCaseUnreachFirst", "InitCaseUnreachLast"] {
+            let (ok, env, targets, _) =
+                run_init(&normalize_def(program, norm, def_name, false), CheckEnv::with_var_tracking(false), BTreeSet::new());
+            assert!(ok, "{def_name} must succeed");
+            assert!(!env.unreachable, "{def_name} has a reachable sibling");
+            assert_eq!(targets, BTreeSet::from([x, y, z]), "{def_name} targets union");
+            assert_eq!(env.bound_vars, Some((false, BTreeSet::from([x]))), "{def_name} Init definite bindings include unreachable arm");
+        }
+
+        // All-unreachable Init Or / Case marks env.unreachable, unions all targets, and keeps pre-existing bound_vars.
+        for def_name in ["InitOrUnreachAll", "InitCaseUnreachAll"] {
+            let mut pre_env = CheckEnv::with_var_tracking(false);
+            pre_env.mark_var_bound(p);
+            let (ok, env, targets, _) = run_init(&normalize_def(program, norm, def_name, false), pre_env, BTreeSet::from([p]));
+            assert!(ok, "{def_name} must succeed");
+            assert!(env.unreachable, "{def_name} must mark unreachable");
+            assert_eq!(targets, BTreeSet::from([p, x, y, z]), "{def_name} must union all arm targets");
+            assert_eq!(env.bound_vars, Some((false, BTreeSet::from([p]))), "{def_name} must not overwrite pre-existing bound_vars");
+        }
+
+        // Empty Or preserves env, targets, and reachability and records InitEvalPlan::Or([]).
+        let empty_or = Expr::new(ExprKind::Or(vec![]), Span::default());
+        let mut pre_env = CheckEnv::with_var_tracking(false);
+        pre_env.mark_var_bound(p);
+        let (ok, env, targets, plan) = run_init(&empty_or, pre_env, BTreeSet::from([p]));
+        assert!(ok);
+        assert!(!env.unreachable);
+        assert_eq!(targets, BTreeSet::from([p]));
+        assert_eq!(env.bound_vars, Some((false, BTreeSet::from([p]))));
+        assert_eq!(plan, InitEvalPlan::Or(vec![]));
+
+        // CASE without OTHER refuses without mutating env, targets, or init_plan.
+        let no_other = normalize_def(program, norm, "InitCaseNoOther", false);
+        let mut pre_env = CheckEnv::with_var_tracking(false);
+        pre_env.mark_var_bound(p);
+        let (ok, env, targets, plan) = run_init(&no_other, pre_env, BTreeSet::from([p]));
+        assert!(!ok);
+        assert!(!env.unreachable);
+        assert_eq!(targets, BTreeSet::from([p]));
+        assert_eq!(env.bound_vars, Some((false, BTreeSet::from([p]))));
+        assert_eq!(plan, InitEvalPlan::ActionLeaf);
+    });
+}
+
+#[test]
+fn action_branch_join_next_or_and_case_primed_and_unreachable_semantics() {
+    let tla = r#"---- MODULE ActionJoinNext ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES x, y, z, p
+Init == x = 0 /\ y = 0 /\ z = 0 /\ p \in Proc
+Next == x' \in 0..2 /\ y' \in 0..3 /\ z' \in 0..1 /\ p' \in Proc
+Inv == x \in 0..2 /\ y \in 0..3 /\ z \in 0..1 /\ p \in Proc
+NextOr2 == (x' = 0 /\ y' = 1) \/ (x' = 5 /\ y' = 3)
+NextOr3 == (x' = 0 /\ y' = 1 /\ z' = 0) \/ (x' = 2 /\ y' = 3) \/ (x' = 5 /\ y' = 2 /\ p' \in Proc)
+NextCase2 == CASE x = 0 -> (x' = 0 /\ y' = 1) [] OTHER -> (x' = 5 /\ y' = 3)
+NextCase3 == CASE x = 0 -> (x' = 0 /\ y' = 1 /\ z' = 0) [] x = 1 -> (x' = 2 /\ y' = 3) [] OTHER -> (x' = 5 /\ y' = 2 /\ p' \in Proc)
+NextOrUnreachFirst == (x' = 99 /\ z' = 1 /\ 0 = 1) \/ (x' = 0 /\ y' = 1) \/ (x' = 2 /\ y' = 2)
+NextOrUnreachLast == (x' = 0 /\ y' = 1) \/ (x' = 2 /\ y' = 2) \/ (x' = 99 /\ z' = 1 /\ 0 = 1)
+NextOrUnreachAll == (x' = 0 /\ 0 = 1) \/ (x' = 1 /\ y' = 1 /\ 1 = 2)
+NextCaseUnreachFirst == CASE x = 0 -> (x' = 99 /\ z' = 1 /\ 0 = 1) [] x = 1 -> (x' = 0 /\ y' = 1) [] OTHER -> (x' = 2 /\ y' = 2)
+NextCaseUnreachLast == CASE x = 0 -> (x' = 0 /\ y' = 1) [] x = 1 -> (x' = 2 /\ y' = 2) [] OTHER -> (x' = 99 /\ z' = 1 /\ 0 = 1)
+NextCaseUnreachAll == CASE x = 0 -> (x' = 0 /\ 0 = 1) [] OTHER -> (x' = 1 /\ y' = 1 /\ 1 = 2)
+NextCaseNoOther == CASE x = 0 -> (x' = 0 /\ y' = 0)
+====
+"#;
+    let groups = [SymGroup::model(vec!["p1".into(), "p2".into()])];
+    with_totality_fixture("ActionJoinNext", tla, ACTION_JOIN_FIXTURE_CFG, &groups, |checker, program, norm, _, _, _| {
+        let [x, y, z, p] = ["x", "y", "z", "p"].map(|n| var_id_of(program, n));
+        let run_next = |expr: &Expr, mut env: CheckEnv, mut targets: BTreeSet<VarId>| {
+            let mut steps = MAX_STEPS;
+            let ok = checker.check_action_formula(expr, true, &mut env, &mut targets, None, &mut steps);
+            (ok, env, targets)
+        };
+
+        // 2-arm and 3-arm Or / Case join conflicting primed bounds and intersect definite primed bindings.
+        for def_name in ["NextOr2", "NextCase2"] {
+            let (ok, env, targets) =
+                run_next(&normalize_def(program, norm, def_name, true), CheckEnv::with_var_tracking(true), BTreeSet::new());
+            assert!(ok, "{def_name}");
+            assert!(!env.unreachable);
+            assert_eq!(targets, BTreeSet::from([x, y]));
+            assert_eq!(env.bound_vars, Some((true, BTreeSet::from([x, y]))));
+            assert_eq!(env.var_overrides.get(&(x, true)), Some(&Shape::Int(Some((0, 5)))));
+            assert_eq!(env.var_overrides.get(&(y, true)), Some(&Shape::Int(Some((1, 3)))));
+        }
+        for def_name in ["NextOr3", "NextCase3"] {
+            let (ok, env, targets) =
+                run_next(&normalize_def(program, norm, def_name, true), CheckEnv::with_var_tracking(true), BTreeSet::new());
+            assert!(ok, "{def_name}");
+            assert!(!env.unreachable);
+            assert_eq!(targets, BTreeSet::from([x, y, z, p]));
+            assert_eq!(env.bound_vars, Some((true, BTreeSet::from([x, y]))));
+            assert_eq!(env.var_overrides.get(&(x, true)), Some(&Shape::Int(Some((0, 5)))));
+            assert_eq!(env.var_overrides.get(&(y, true)), Some(&Shape::Int(Some((1, 3)))));
+            assert!(!env.var_overrides.contains_key(&(z, true)));
+            assert!(!env.var_overrides.contains_key(&(p, true)));
+        }
+
+        // In Next, unreachable arms (first or last) still union targets but are skipped for bound_vars and primed overrides.
+        for def_name in ["NextOrUnreachFirst", "NextOrUnreachLast", "NextCaseUnreachFirst", "NextCaseUnreachLast"] {
+            let (ok, env, targets) =
+                run_next(&normalize_def(program, norm, def_name, true), CheckEnv::with_var_tracking(true), BTreeSet::new());
+            assert!(ok, "{def_name}");
+            assert!(!env.unreachable);
+            assert_eq!(targets, BTreeSet::from([x, y, z]), "{def_name} targets union");
+            assert_eq!(env.bound_vars, Some((true, BTreeSet::from([x, y]))), "{def_name} reachable definite bindings");
+            assert_eq!(env.var_overrides.get(&(x, true)), Some(&Shape::Int(Some((0, 2)))), "{def_name} must ignore unreachable x' = 99");
+            assert_eq!(env.var_overrides.get(&(y, true)), Some(&Shape::Int(Some((1, 2)))));
+            assert!(!env.var_overrides.contains_key(&(z, true)));
+        }
+
+        // All-unreachable Next Or / Case marks unreachable, unions targets, and preserves pre-existing bound_vars/overrides.
+        for def_name in ["NextOrUnreachAll", "NextCaseUnreachAll"] {
+            let mut pre_env = CheckEnv::with_var_tracking(true);
+            pre_env.mark_var_bound(p);
+            pre_env.bind_var_override(p, true, Shape::Int(Some((7, 7))));
+            let (ok, env, targets) = run_next(&normalize_def(program, norm, def_name, true), pre_env, BTreeSet::from([p]));
+            assert!(ok, "{def_name}");
+            assert!(env.unreachable);
+            assert_eq!(targets, BTreeSet::from([p, x, y]));
+            assert_eq!(env.bound_vars, Some((true, BTreeSet::from([p]))));
+            assert_eq!(env.var_overrides.get(&(p, true)), Some(&Shape::Int(Some((7, 7)))));
+            assert!(!env.var_overrides.contains_key(&(x, true)));
+        }
+
+        // Empty Or and CASE without OTHER in Next.
+        let empty_or = Expr::new(ExprKind::Or(vec![]), Span::default());
+        let mut pre_env = CheckEnv::with_var_tracking(true);
+        pre_env.mark_var_bound(p);
+        pre_env.bind_var_override(p, true, Shape::Int(Some((4, 4))));
+        let (ok, env, targets) = run_next(&empty_or, pre_env.clone(), BTreeSet::from([p]));
+        assert!(ok);
+        assert!(!env.unreachable);
+        assert_eq!(targets, BTreeSet::from([p]));
+        assert_eq!(env.bound_vars, Some((true, BTreeSet::from([p]))));
+        assert_eq!(env.var_overrides.get(&(p, true)), Some(&Shape::Int(Some((4, 4)))));
+
+        let no_other = normalize_def(program, norm, "NextCaseNoOther", true);
+        let (ok, env, targets) = run_next(&no_other, pre_env, BTreeSet::from([p]));
+        assert!(!ok);
+        assert!(!env.unreachable);
+        assert_eq!(targets, BTreeSet::from([p]));
+        assert_eq!(env.bound_vars, Some((true, BTreeSet::from([p]))));
+        assert_eq!(env.var_overrides.get(&(p, true)), Some(&Shape::Int(Some((4, 4)))));
+    });
+}
+
+#[test]
+fn action_branch_join_isolation_failure_commit_budget_and_distributed_or() {
+    let tla = r#"---- MODULE ActionJoinGuards ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES x, y, z, p
+Init == x = 0 /\ y = 0 /\ z = 0 /\ p \in Proc
+Next == x' \in 0..2 /\ y' \in 0..3 /\ z' \in 0..1 /\ p' \in Proc
+Inv == x \in 0..2 /\ y \in 0..3 /\ z \in 0..1 /\ p \in Proc
+NextOrLeak == (x' = 0 /\ y' = 0) \/ (y' = x' /\ x' = 1)
+NextCaseGuardLeak == CASE TRUE -> (x' = 0) [] (x' = 0) -> (x' = 1) [] OTHER -> (x' = 2)
+NextCaseOtherLeak == CASE TRUE -> (x' = 0) [] OTHER -> (y' = x' /\ x' = 1)
+NextOrFailMid == (x' = 0 /\ y' = 1) \/ (y' = z' /\ z' = 0) \/ (x' = 1 /\ y' = 2 /\ z' = 1 /\ p' \in Proc)
+NextOrFailPrefix == (x' = 0 /\ y' = 1) \/ (y' = z' /\ z' = 0)
+NextCaseFailMid == CASE TRUE -> (x' = 0 /\ y' = 1) [] FALSE -> (y' = z' /\ z' = 0) [] OTHER -> (x' = 1 /\ y' = 2 /\ z' = 1 /\ p' \in Proc)
+NextCaseFailMidTinyOther == CASE TRUE -> (x' = 0 /\ y' = 1) [] FALSE -> (y' = z' /\ z' = 0) [] OTHER -> TRUE
+NextOrWide == (x' = 0 /\ y' = 1) \/ (x' = 1 /\ y' = 2) \/ (x' = 2 /\ y' = 3)
+NextCaseWide == CASE x = 0 -> (x' = 0 /\ y' = 1) [] x = 1 -> (x' = 1 /\ y' = 2) [] OTHER -> (x' = 2 /\ y' = 3)
+NextDistGood == (x' = x + 1 \/ x' = 0 \/ x' = 1) /\ x' <= 2 /\ [i \in 0..2 |-> TRUE][x'] /\ p' \in Proc
+NextDistBad == (x' = x + 1 \/ x' = 0 \/ x' = 1) /\ [i \in 0..2 |-> TRUE][x'] /\ x' <= 2 /\ p' \in Proc
+====
+"#;
+    let groups = [SymGroup::model(vec!["p1".into(), "p2".into()])];
+    with_totality_fixture("ActionJoinGuards", tla, ACTION_JOIN_FIXTURE_CFG, &groups, |checker, program, norm, _, _, _| {
+        let [x, p] = ["x", "p"].map(|n| var_id_of(program, n));
+        let mut run = |def_name: &str, mut env: CheckEnv, mut targets: BTreeSet<VarId>, mut steps: usize| {
+            let expr = normalize_def(program, norm, def_name, true);
+            let ok = checker.check_action_formula(&expr, true, &mut env, &mut targets, None, &mut steps);
+            (ok, env, targets, steps)
+        };
+
+        // 1. Siblings clone the same input env/targets independently: arm 1 cannot leak into arm 2 or OTHER.
+        for def_name in ["NextOrLeak", "NextCaseGuardLeak", "NextCaseOtherLeak"] {
+            let (ok, env, targets, _) = run(def_name, CheckEnv::with_var_tracking(true), BTreeSet::new(), MAX_STEPS);
+            assert!(!ok, "{def_name} must reject cross-arm leakage");
+            assert!(targets.is_empty() && env.bound_vars == Some((true, BTreeSet::new())) && env.var_overrides.is_empty());
+        }
+
+        // 2. Commit only on success & first-failure short-circuit with monotone step budget.
+        let mut pre_env = CheckEnv::with_var_tracking(true);
+        pre_env.mark_var_bound(p);
+        pre_env.bind_var_override(p, true, Shape::Int(Some((1, 1))));
+        let pre_targets = BTreeSet::from([p]);
+
+        let (ok_mid, env_mid, targets_mid, steps_mid) = run("NextOrFailMid", pre_env.clone(), pre_targets.clone(), MAX_STEPS);
+        let (ok_pfx, _, _, steps_pfx) = run("NextOrFailPrefix", pre_env.clone(), pre_targets.clone(), MAX_STEPS);
+        assert!(!ok_mid && !ok_pfx);
+        assert_eq!(
+            (targets_mid, env_mid.bound_vars, env_mid.var_overrides),
+            (pre_targets.clone(), pre_env.bound_vars.clone(), pre_env.var_overrides.clone())
+        );
+        assert!(steps_mid < MAX_STEPS && steps_mid == steps_pfx, "Or must stop at first failing arm");
+
+        let (ok_case, env_case, targets_case, steps_case) = run("NextCaseFailMid", pre_env.clone(), pre_targets.clone(), MAX_STEPS);
+        let (ok_tiny, _, _, steps_tiny) = run("NextCaseFailMidTinyOther", pre_env.clone(), pre_targets.clone(), MAX_STEPS);
+        assert!(!ok_case && !ok_tiny);
+        assert_eq!(
+            (targets_case, env_case.bound_vars, env_case.var_overrides),
+            (pre_targets.clone(), pre_env.bound_vars.clone(), pre_env.var_overrides.clone())
+        );
+        assert!(steps_case < MAX_STEPS && steps_case == steps_tiny, "Case must stop at first failing arm before OTHER");
+
+        // 3. Exhausting shared monotone budget mid-disjunction / mid-CASE fails closed without committing.
+        for def_name in ["NextOrWide", "NextCaseWide"] {
+            let (ok_full, _, _, full_steps) = run(def_name, pre_env.clone(), pre_targets.clone(), MAX_STEPS);
+            assert!(ok_full);
+            let needed = MAX_STEPS - full_steps;
+            assert!(needed > 4);
+            let (ok_tight, env_tight, targets_tight, tight_steps) = run(def_name, pre_env.clone(), pre_targets.clone(), needed / 2);
+            assert!(!ok_tight && tight_steps == 0);
+            assert_eq!(
+                (targets_tight, env_tight.bound_vars, env_tight.var_overrides),
+                (pre_targets.clone(), pre_env.bound_vars.clone(), pre_env.var_overrides.clone())
+            );
+        }
+
+        // 4. Distributed 3-arm Or with trailing guard succeeds while earlier invalid lookup refuses.
+        let (ok_good, good_env, _, _) = run("NextDistGood", CheckEnv::with_var_tracking(true), BTreeSet::new(), MAX_STEPS);
+        assert!(ok_good);
+        assert_eq!(good_env.var_overrides.get(&(x, true)), Some(&Shape::Int(Some((0, 2)))));
+
+        let (ok_bad, bad_env, bad_targets, _) = run("NextDistBad", pre_env.clone(), pre_targets.clone(), MAX_STEPS);
+        assert!(!ok_bad);
+        assert_eq!((bad_targets, bad_env.bound_vars, bad_env.var_overrides), (pre_targets, pre_env.bound_vars, pre_env.var_overrides));
+    });
 }

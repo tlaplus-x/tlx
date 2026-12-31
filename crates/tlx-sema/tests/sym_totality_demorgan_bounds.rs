@@ -6,8 +6,9 @@
 //!    reversed/strict/interval/pre-placed perturbations).
 
 use super::{
-    angle_action, load_with_cfg as load, root_call as def_call, std_roots, symmetry_certificate_with_typed_groups_and_layout,
-    temporal_symmetry_certificate_with_typed_groups_and_layout, verify_lean, SAFETY_THEOREMS, TEMPORAL_THEOREMS,
+    angle_action, load_with_cfg as load, partial_equiv_symmetry_certificate_with_spec, root_call as def_call, std_roots,
+    symmetry_certificate_with_typed_groups_and_layout, temporal_symmetry_certificate_with_typed_groups_and_layout, verify_lean,
+    SAFETY_THEOREMS, TEMPORAL_THEOREMS,
 };
 use tlx_sema::optimize::{CheckSpec, SymGroup, TemporalFairness, TemporalSpec};
 
@@ -296,4 +297,124 @@ fn intersection_with_lazy_subset_element_rejects_in_both_orders_while_direct_sub
             .unwrap_or_else(|| panic!("{name} must certify when every yielded set element is materialized"));
         assert!(cert.certificate.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
     }
+}
+
+#[test]
+fn action_or_and_case_branch_joins_certify_and_refuse_unsound_controls() {
+    let cfg_src = "CONSTANTS\n  Proc = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let groups = [SymGroup::model(vec!["p1".into(), "p2".into()])];
+    let raw_groups = vec![vec!["p1".into(), "p2".into()]];
+
+    // 1. 3-branch CASE and 3-arm Or in Init + Next: disjunct 1 feeds a 3-branch CASE with
+    //    an unreachable out-of-range arm (`x' = 99 /\ 0 = 1`) directly into `[i \in 0..2 |-> TRUE][x']`
+    //    (requiring the unreachable arm to be skipped in `joined_primes`), while disjunct 2 exercises
+    //    a distributed 3-arm Or with a trailing `x' <= 2` guard before the lookup.
+    let case_and_or_tla = r#"---- MODULE CaseOrJoinCert ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES x, p
+Init ==
+  CASE TRUE -> (x = 0 /\ p \in Proc)
+    [] FALSE -> (x = 1 /\ p \in Proc)
+    [] OTHER -> (x = 2 /\ p \in Proc)
+Next ==
+  /\ ( ( (CASE x = 0 -> (x' = 99 /\ 0 = 1)
+            [] x = 1 -> (x' = 2)
+            [] OTHER -> (x' = 0 \/ x' = 1))
+         /\ [i \in 0..2 |-> TRUE][x'] )
+       \/ ( (x' = x + 1 \/ x' = 0 \/ x' = 1)
+            /\ x' <= 2
+            /\ [i \in 0..2 |-> TRUE][x'] ) )
+  /\ p' \in Proc
+Inv == x \in 0..2 /\ p \in Proc
+====
+"#;
+    let (p, cfg) = load("CaseOrJoinCert", case_and_or_tla, cfg_src);
+    let [init, next, inv] = std_roots(&p);
+    let cert = symmetry_certificate_with_typed_groups_and_layout(&p, &cfg, &init, &next, CheckSpec::invariants_only(&[inv]), &groups)
+        .expect("3-branch CASE + 3-arm Or with unreachable arm and guarded bound must certify");
+    assert!(cert.certificate.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+    verify_lean("case-or-join-cert", &cert.certificate, SAFETY_THEOREMS);
+
+    // 2. Partial Init with 3-branch CASE mixing post-assignment predicate mode and pre-assignment action mode.
+    let partial_case_init = r#"---- MODULE PartialCaseInit ----
+EXTENDS Naturals, Sequences
+CONSTANTS Proc
+VARIABLES x, s, p
+Guard == p \in Proc \/ (CHOOSE n \in 1..2 : n > 2) = 1
+Init ==
+  CASE TRUE -> (p \in Proc /\ x = 0 /\ s = <<>> /\ Guard)
+    [] FALSE -> (p \in Proc /\ Guard /\ x = 1 /\ s = <<>>)
+    [] OTHER -> (p \in Proc /\ x = 2 /\ s = <<>> /\ Guard)
+Next == UNCHANGED <<x, s, p>>
+Inv == x \in 0..2 /\ p \in Proc
+====
+"#;
+    let (p, cfg) = load("PartialCaseInit", partial_case_init, cfg_src);
+    let [init, next, inv] = std_roots(&p);
+    let partial_cert =
+        partial_equiv_symmetry_certificate_with_spec(&p, &cfg, &init, &next, CheckSpec::invariants_only(&[inv]), &raw_groups)
+            .expect("3-branch CASE partial Init must certify with per-arm InitEvalPlan");
+    assert_eq!(
+        partial_cert.matches("(Form.ofExpr (Expr.ofForm ").count(),
+        2,
+        "arms 1 and OTHER lower Guard as Predicate (2 wraps); arm 2 stays enumerative"
+    );
+
+    // 3. Negative controls: conflicting reachable primed bounds (0..3 vs 0..2 lookup),
+    //    CASE without OTHER, and distributed 3-arm Or with an earlier invalid lookup.
+    let bad_conflict = r#"---- MODULE CaseConflictReject ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES x, p
+Init == x = 0 /\ p \in Proc
+Next ==
+  /\ (CASE x = 0 -> (x' = 0) [] x = 1 -> (x' = 1) [] OTHER -> (x' = 3))
+  /\ [i \in 0..2 |-> TRUE][x']
+  /\ p' \in Proc
+Inv == x \in 0..3 /\ p \in Proc
+====
+"#;
+    let (p, cfg) = load("CaseConflictReject", bad_conflict, cfg_src);
+    let [init, next, inv] = std_roots(&p);
+    assert!(
+        symmetry_certificate_with_typed_groups_and_layout(&p, &cfg, &init, &next, CheckSpec::invariants_only(&[inv]), &groups).is_none(),
+        "conflicting reachable primed bounds (x' = 3) must refuse 0..2 lookup"
+    );
+
+    let bad_no_other = r#"---- MODULE CaseNoOtherReject ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES x, p
+Init == x = 0 /\ p \in Proc
+Next == (CASE x = 0 -> (x' = 0 /\ p' \in Proc))
+Inv == x = 0 /\ p \in Proc
+====
+"#;
+    let (p, cfg) = load("CaseNoOtherReject", bad_no_other, cfg_src);
+    let [init, next, inv] = std_roots(&p);
+    assert!(
+        symmetry_certificate_with_typed_groups_and_layout(&p, &cfg, &init, &next, CheckSpec::invariants_only(&[inv]), &groups).is_none(),
+        "CASE without OTHER in Next must refuse"
+    );
+
+    let bad_dist_lookup = r#"---- MODULE DistOrLookupReject ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES x, p
+Init == x = 0 /\ p \in Proc
+Next ==
+  /\ (x' = x + 1 \/ x' = 0 \/ x' = 1)
+  /\ (\A q \in Proc : (q # p \/ x' <= 2) /\ [i \in 0..2 |-> TRUE][x'])
+  /\ x' <= 2
+  /\ p' \in Proc
+Inv == x \in 0..2 /\ p \in Proc
+====
+"#;
+    let (p, cfg) = load("DistOrLookupReject", bad_dist_lookup, cfg_src);
+    let [init, next, inv] = std_roots(&p);
+    assert!(
+        symmetry_certificate_with_typed_groups_and_layout(&p, &cfg, &init, &next, CheckSpec::invariants_only(&[inv]), &groups).is_none(),
+        "distributed 3-arm Or with trailing guard must NOT hide an earlier invalid lookup"
+    );
 }
