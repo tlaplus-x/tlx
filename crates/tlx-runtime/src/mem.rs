@@ -372,7 +372,13 @@ impl RssGuard {
     /// Ok while the process is within the limit, else the message of the
     /// failure, `what` (described lazily) being what grows.
     pub(crate) fn check(&self, what: &dyn Fn() -> String) -> Result<(), String> {
-        self.check_reserve_with(tlx_base::heap::is_tracking_active(), 0, what)
+        self.check_reserve(0, what)
+    }
+
+    /// Ok while `live_allocated + reserve_bytes` stays within the limit, else
+    /// the `liveness needs more memory` failure message.
+    pub(crate) fn check_reserve(&self, reserve_bytes: usize, what: &dyn Fn() -> String) -> Result<(), String> {
+        self.check_reserve_with(tlx_base::heap::is_tracking_active(), reserve_bytes, what)
     }
 
     fn check_reserve_with(&self, tracking_active: bool, reserve_bytes: usize, what: &dyn Fn() -> String) -> Result<(), String> {

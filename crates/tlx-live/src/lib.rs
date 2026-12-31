@@ -26,7 +26,7 @@ pub use graph::{Bits, Csr, Ids, Offsets, SliceBuf, Stutter};
 pub use normal::{branches, is_tautology, needs_cycle_conditions};
 pub use tlc::{
     check_concrete, check_size, check_trace, referenced_atoms, reports_early, schedule_checks, schedule_solution_checks,
-    tableau_initial_checks, AtomMemo, CLasso, CStep, CheckExpr, Conc, ConcreteChecker, Event, Expand, Expansion, LiveChecks,
+    tableau_initial_checks, AtomMemo, CLasso, CStep, CheckExpr, Conc, ConcreteChecker, ConcreteError, Event, Expand, Expansion, LiveChecks,
     LiveLimitError, SolutionChecks, SolutionSchedule, StateCheckTrie, Succ, TraceState,
 };
 
@@ -99,8 +99,8 @@ pub struct Lasso {
 }
 
 /// Like [`check_lasso`], on a graph in CSR form.
-pub fn check_lasso_csr(g: &Csr, prop: &Ltl, fairness: &[Fairness]) -> Result<(), Lasso> {
-    check_lasso_csr_within(g, prop, fairness, &mut |_, _, _| true).unwrap_or(Ok(()))
+pub fn check_lasso_csr(g: &Csr, prop: &Ltl, fairness: &[Fairness]) -> Result<Result<(), Lasso>, Exhausted> {
+    check_lasso_csr_within(g, prop, fairness, &mut |_, _, _| true)
 }
 
 /// What a check did (for statistics; see [`check_lasso_csr_stats`]).
@@ -122,10 +122,17 @@ pub struct CheckStats {
     pub search_secs: f64,
 }
 
-/// The product graph was too large: the memory check given to
-/// [`check_lasso_csr_within`] or [`check_lasso_within`] stopped it.
+/// Why checking a behavior graph could not complete: either the caller's
+/// memory check declined a required allocation, or a bounded compact
+/// cycle-condition search exhausted its static work budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Exhausted;
+pub enum Exhausted {
+    /// The memory check given to [`check_lasso_csr_within`] or
+    /// [`check_lasso_within`] stopped the search.
+    Memory,
+    /// A compact cycle-condition search exceeded the static work budget.
+    Limit,
+}
 
 /// [`check_lasso_csr`] with a memory check: `within(nodes, edges, reserve_bytes)`
 /// runs periodically during tableau construction (`nodes == 0, edges == 0,
@@ -200,15 +207,17 @@ fn check_lasso_csr_stats_mode(
     match search::find_fair_accepting(&view, prop, fairness, threads, within, stats, direct) {
         Ok(Some(l)) => Ok(Err(l)),
         Ok(None) => Ok(Ok(())),
-        Err(()) => Err(Exhausted),
+        Err(e) => Err(e),
     }
 }
 
-/// `Ok(())` if every behavior of the graph (infinite path from an initial
-/// state) that satisfies all fairness constraints satisfies `prop`; otherwise
-/// a [`Lasso`] counterexample naming the edge taken at every step.
-pub fn check_lasso(g: &Graph, prop: &Ltl, fairness: &[Fairness]) -> Result<(), Lasso> {
-    check_lasso_within(g, prop, fairness, &mut |_, _, _| true).unwrap_or(Ok(()))
+/// `Ok(Ok(()))` if every behavior of the graph (infinite path from an initial
+/// state) that satisfies all fairness constraints satisfies `prop`;
+/// `Ok(Err(lasso))` for a [`Lasso`] counterexample naming the edge taken at
+/// every step; or `Err(Exhausted)` if a bounded compact cycle-condition search
+/// exhausted its static work budget without completing.
+pub fn check_lasso(g: &Graph, prop: &Ltl, fairness: &[Fairness]) -> Result<Result<(), Lasso>, Exhausted> {
+    check_lasso_within(g, prop, fairness, &mut |_, _, _| true)
 }
 
 /// [`check_lasso`] with a memory check, as [`check_lasso_csr_within`].
@@ -509,9 +518,9 @@ mod tests {
                 assert!(mapped.bytes() > mapped.anon_bytes());
                 // Identical verdicts and lassos both without fairness (violated) and with fairness (holds).
                 assert_eq!(check_lasso_csr(&mapped, &prop, &[]), check_lasso_csr(&heap, &prop, &[]));
-                assert!(check_lasso_csr(&mapped, &prop, &[]).is_err());
+                assert!(check_lasso_csr(&mapped, &prop, &[]).expect("not exhausted").is_err());
                 assert_eq!(check_lasso_csr(&mapped, &prop, &fair), check_lasso_csr(&heap, &prop, &fair));
-                assert!(check_lasso_csr(&mapped, &prop, &fair).is_ok());
+                assert!(check_lasso_csr(&mapped, &prop, &fair).expect("not exhausted").is_ok());
             }
         }
 
@@ -535,6 +544,6 @@ mod tests {
             stutter: Stutter::Implicit { nodes: 1, pat: 0 },
         };
         assert_eq!(empty_edges.edge_count(), 1);
-        assert!(check_lasso_csr(&empty_edges, &prop, &[]).is_ok());
+        assert!(check_lasso_csr(&empty_edges, &prop, &[]).expect("not exhausted").is_ok());
     }
 }

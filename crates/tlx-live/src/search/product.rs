@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use crate::recurrence::Condition;
 use crate::tableau::Automaton;
+use crate::tlc::PemExpr;
 use crate::{Bits, CsrView, Ids, Offsets};
 
 use super::automaton::{AutInfo, GraphBfs, NodeMap, Part};
@@ -51,6 +52,8 @@ pub(super) struct Check<'a> {
     /// Its persistence conditions: the product keeps only the edges whose
     /// position satisfies them.
     pub(super) persist: &'a [Condition],
+    /// Optional compact pure-PEM tree when DNF exceeded `MAX_DISJUNCTS`.
+    pub(super) pem: Option<&'a PemExpr>,
 }
 
 /// The reachable product in CSR form, without the nodes of waiting states
@@ -264,10 +267,43 @@ impl<'a> Product<'a> {
         Some(p)
     }
 
+    /// Count the number of edges on the BFS-tree path from an initial node to `v`.
+    fn prefix_len(&self, mut v: u32) -> usize {
+        let mut len = 0usize;
+        loop {
+            match self.parent[v as usize] {
+                (NONE, _) => break,
+                (FROM_WAITING, _) => {
+                    let bfs = self.bfs.expect("entered from a waiting state");
+                    let mut s = self.st[v as usize];
+                    loop {
+                        let (u, _) = bfs.into[s as usize];
+                        len += 1;
+                        s = u;
+                        if bfs.is_init(s) {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                (u, _) => {
+                    len += 1;
+                    v = u;
+                }
+            }
+        }
+        len
+    }
+
     /// The path in the BFS tree from an initial node to node `v`: per
-    /// position, the graph state and the index of the graph edge leaving it.
-    pub(super) fn prefix(&self, v: u32) -> Vec<(u32, u32)> {
-        let mut path = Vec::new();
+    /// position, the graph state and the index of the graph edge leaving it,
+    /// reserving its exact byte footprint against `budget` before allocating.
+    pub(super) fn prefix_within<B: Budget + ?Sized>(&self, v: u32, budget: &mut B) -> Option<Vec<(u32, u32)>> {
+        let len = self.prefix_len(v);
+        if len > 0 && !budget.check(self.st.len(), self.tgt.len(), len.saturating_mul(std::mem::size_of::<(u32, u32)>())) {
+            return None;
+        }
+        let mut path = Vec::with_capacity(len);
         let mut v = v;
         loop {
             match self.parent[v as usize] {
@@ -292,7 +328,7 @@ impl<'a> Product<'a> {
             }
         }
         path.reverse();
-        path
+        Some(path)
     }
 }
 
@@ -354,5 +390,58 @@ impl Prod for Product<'_> {
     #[inline]
     fn edge_bits(&self, v: u32, e: usize) -> &Bits {
         self.g.edge(self.st[v as usize], self.gedge.get(e) as usize).1
+    }
+}
+
+impl crate::tlc::pem_search::PemGraph for Product<'_> {
+    fn has_init(&self) -> bool {
+        !self.st.is_empty()
+    }
+
+    fn node_count(&self) -> usize {
+        self.st.len()
+    }
+
+    fn edge_count(&self) -> usize {
+        self.tgt.len()
+    }
+
+    #[inline]
+    fn out(&self, v: u32) -> Range<usize> {
+        self.off.range(v as usize)
+    }
+
+    #[inline]
+    fn edge_target(&self, e: usize) -> u32 {
+        self.tgt[e]
+    }
+
+    #[inline]
+    fn live(&self, v: u32) -> bool {
+        Prod::live(self, v)
+    }
+
+    #[inline]
+    fn node_acc(&self, v: u32) -> &[bool] {
+        Prod::acc(self, v)
+    }
+
+    fn num_acc(&self) -> usize {
+        self.aut.num_acc
+    }
+
+    #[inline]
+    fn node_state_bits(&self, v: u32) -> &Bits {
+        Prod::node_bits(self, v)
+    }
+
+    #[inline]
+    fn edge_action_bits(&self, v: u32, e: usize) -> &Bits {
+        Prod::edge_bits(self, v, e)
+    }
+
+    #[inline]
+    fn edge_eval_bits(&self, v: u32, e: usize) -> (&Bits, &Bits) {
+        (Prod::node_bits(self, v), Prod::edge_bits(self, v, e))
     }
 }

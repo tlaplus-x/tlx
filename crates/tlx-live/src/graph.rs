@@ -583,6 +583,11 @@ impl CsrView<'_> {
     }
 
     #[inline]
+    pub(crate) fn state_pats(&self) -> &[Bits] {
+        &self.csr.state_pats
+    }
+
+    #[inline]
     pub(crate) fn degree(&self, s: u32) -> usize {
         self.csr.degree(s)
     }

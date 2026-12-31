@@ -25,24 +25,27 @@ pub fn check_trace<M: Model>(
         Err(e) => return LiveResult::Error(e),
     };
     for (i, (_, f)) in input.props.iter().enumerate() {
-        if let Some(l) = tlx_live::check_trace(&states, f, &input.fairness) {
-            let conc: Vec<u32> = l.prefix.iter().chain(&l.cycle).map(|s| trace_pos(s.conc)).collect();
-            let seq: Vec<(u32, &M::State, u32)> =
-                l.prefix.iter().chain(&l.cycle).zip(&conc).map(|(s, &c)| (s.node, &trace[c as usize].0, s.label)).collect();
-            let sh = Shape::new(&seq, l.prefix.len());
-            let names = violated_names(
-                input,
-                &sh,
-                &mut |k| {
-                    Ok(states
-                        .iter()
-                        .find(|t| t.conc == conc[sh.shown[k].pos])
-                        .map_or_else(|| std::borrow::Cow::Owned(tlx_live::Bits::new()), |t| std::borrow::Cow::Borrowed(&t.bits)))
-                },
-                &mut |k| step_bits(bits, seq[sh.shown[k].pos].1, seq[sh.shown[sh.next(k)].pos].1),
-            );
-            return violated(names, i, &seq, &sh);
-        }
+        let lasso = match tlx_live::check_trace(&states, f, &input.fairness) {
+            Ok(Some(l)) => l,
+            Ok(None) => continue,
+            Err(e) => return LiveResult::Error(ModelError::new(e.to_string())),
+        };
+        let conc: Vec<u32> = lasso.prefix.iter().chain(&lasso.cycle).map(|s| trace_pos(s.conc)).collect();
+        let seq: Vec<(u32, &M::State, u32)> =
+            lasso.prefix.iter().chain(&lasso.cycle).zip(&conc).map(|(s, &c)| (s.node, &trace[c as usize].0, s.label)).collect();
+        let sh = Shape::new(&seq, lasso.prefix.len());
+        let names = violated_names(
+            input,
+            &sh,
+            &mut |k| {
+                Ok(states
+                    .iter()
+                    .find(|t| t.conc == conc[sh.shown[k].pos])
+                    .map_or_else(|| std::borrow::Cow::Owned(tlx_live::Bits::new()), |t| std::borrow::Cow::Borrowed(&t.bits)))
+            },
+            &mut |k| step_bits(bits, seq[sh.shown[k].pos].1, seq[sh.shown[sh.next(k)].pos].1),
+        );
+        return violated(names, i, &seq, &sh);
     }
     LiveResult::Holds
 }

@@ -19,7 +19,7 @@ fn agrees_with_brute_force() {
         let g = random_graph(&mut r);
         let prop = random_formula(&mut r, 3);
         let fair = random_fairness(&mut r);
-        let got = check_lasso(&g, &prop, &fair);
+        let got = check_lasso(&g, &prop, &fair).expect("random case stays within budget");
         let brute = brute_force(&g, &prop, &fair, 7);
         match (&got, &brute) {
             (Ok(()), None) => {}
@@ -98,7 +98,7 @@ fn tlc_algorithm_agrees_without_view() {
             events.push(Event::Next { node: s, exp: expansion(&g, s) });
             i += 1;
         }
-        let want = check_lasso(&g, &prop, &fair);
+        let want = check_lasso(&g, &prop, &fair).expect("random case stays within budget");
         let got = check_concrete(&events, &mut Ex(&g), &prop, &fair).expect("no expansion errors");
         match (&want, &got) {
             (Ok(()), Ok(())) => {}
@@ -182,18 +182,20 @@ fn csr_relabeled_agrees() {
             let mut st = CheckStats::default();
             check_lasso_csr_stats_reference(csr, &prop, &fair, 1, &mut |_, _, _| true, &mut st).expect("no memory limit")
         };
-        let want = check_lasso(&g, &prop, &fair);
+        let want = check_lasso(&g, &prop, &fair).expect("random case stays within budget");
         // The reference product keeps the exact counterexample under relabeling.
         let ref_plain = reference(&Csr::from_graph(&g));
         assert_eq!(ref_plain.is_err(), want.is_err(), "case {case}: reference verdict\n{g:?}\n{prop:?}\n{fair:?}");
         let ref_relabeled = reference(&c).map_err(|l| Lasso { prefix: back(l.prefix), cycle: back(l.cycle) });
         assert_eq!(ref_relabeled, ref_plain, "case {case}: reference product under relabeling\n{g:?}\n{prop:?}\n{fair:?}");
         // Without renumbering, the direct search agrees exactly.
-        let direct_plain = check_lasso_csr(&Csr::from_graph(&g), &prop, &fair);
+        let direct_plain = check_lasso_csr(&Csr::from_graph(&g), &prop, &fair).expect("random case stays within budget");
         assert_eq!(direct_plain, want, "case {case}: from_graph");
         // Renumbering only changes which valid counterexample the direct
         // search reports.
-        let got = check_lasso_csr(&c, &prop, &fair).map_err(|l| Lasso { prefix: back(l.prefix), cycle: back(l.cycle) });
+        let got = check_lasso_csr(&c, &prop, &fair)
+            .expect("random case stays within budget")
+            .map_err(|l| Lasso { prefix: back(l.prefix), cycle: back(l.cycle) });
         assert_eq!(got.is_err(), want.is_err(), "case {case}: relabeled verdict\n{g:?}\n{prop:?}\n{fair:?}");
         if let Err(l) = &got {
             assert!(lasso_error(&g, &prop, &fair, l).is_none(), "case {case}: invalid relabeled counterexample {l:?}");
@@ -224,12 +226,14 @@ fn csr_relabeled_agrees() {
             ci.off.push(ci.tgt.len());
         }
         ci.stutter = tlx_live::Stutter::Implicit { nodes: n as u32, pat: stut_pat };
-        let want_tail = check_lasso(&g_tail, &prop, &fair);
+        let want_tail = check_lasso(&g_tail, &prop, &fair).expect("random case stays within budget");
         let ref_tail_plain = reference(&Csr::from_graph(&g_tail));
         assert_eq!(ref_tail_plain.is_err(), want_tail.is_err(), "case {case}: implicit stutter reference verdict");
         let ref_tail = reference(&ci).map_err(|l| Lasso { prefix: back(l.prefix), cycle: back(l.cycle) });
         assert_eq!(ref_tail, ref_tail_plain, "case {case}: reference product with implicit stutter\n{g_tail:?}\n{prop:?}\n{fair:?}");
-        let got_tail = check_lasso_csr(&ci, &prop, &fair).map_err(|l| Lasso { prefix: back(l.prefix), cycle: back(l.cycle) });
+        let got_tail = check_lasso_csr(&ci, &prop, &fair)
+            .expect("random case stays within budget")
+            .map_err(|l| Lasso { prefix: back(l.prefix), cycle: back(l.cycle) });
         assert_eq!(got_tail.is_err(), want_tail.is_err(), "case {case}: implicit stutter verdict\n{g_tail:?}\n{prop:?}\n{fair:?}");
         if let Err(l) = &got_tail {
             assert!(lasso_error(&g_tail, &prop, &fair, l).is_none(), "case {case}: invalid implicit-stutter counterexample {l:?}");
@@ -249,7 +253,7 @@ fn recurrence_conjunctions_agree_with_lasso_enumeration() {
         let fair = random_fairness(&mut r);
         let bodies = vec![and(vec![st(0), not(act(0))]), or(vec![not(st(1)), act(1)]), if case % 5 == 0 { Ltl::True } else { st(2) }];
         let prop = not(and(bodies.into_iter().map(|b| always(eventually(b))).collect()));
-        match check_lasso(&g, &prop, &fair) {
+        match check_lasso(&g, &prop, &fair).expect("random case stays within budget") {
             Err(l) => assert!(lasso_error(&g, &prop, &fair, &l).is_none(), "case {case}: {l:?}"),
             Ok(()) => assert!(brute_force(&g, &prop, &fair, 7).is_none(), "case {case}: missed violation"),
         }
@@ -400,8 +404,8 @@ fn trace_product_agrees_with_lasso_and_brute_force() {
         with_revisit += usize::from(revisited);
         with_branch_after_revisit += usize::from(branched_after_revisit);
 
-        let want = check_lasso(&g_trace, &prop, &fair);
-        let got = check_trace(&trace, &prop, &fair);
+        let want = check_lasso(&g_trace, &prop, &fair).expect("random trace stays within budget");
+        let got = check_trace(&trace, &prop, &fair).expect("random trace stays within budget");
         match (&want, &got) {
             (Ok(()), None) => {
                 if !cfg!(miri) {

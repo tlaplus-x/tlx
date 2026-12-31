@@ -34,8 +34,14 @@ pub(super) fn check_recorded<M: Model>(
     match scan(input, g, workers, guard, spill) {
         Ok(Some(witness)) => witness.replay(m, input),
         Ok(None) => LiveResult::Holds,
-        Err(msg) => LiveResult::OutOfMemory(msg),
+        Err(ScanErr::OutOfMemory(msg)) => LiveResult::OutOfMemory(msg),
+        Err(ScanErr::Limit(err)) => LiveResult::Error(ModelError::new(err.to_string())),
     }
+}
+
+pub(crate) enum ScanErr {
+    OutOfMemory(String),
+    Limit(tlx_live::LiveLimitError),
 }
 
 /// Evidence owned independently of the graph and the workers' value store.
@@ -125,7 +131,7 @@ pub(crate) fn scan(
     workers: usize,
     guard: RssGuard,
     spill: &Spill,
-) -> Result<Option<RecordedWitness>, String> {
+) -> Result<Option<RecordedWitness>, ScanErr> {
     record_live_graph(&g);
     let LiveGraph { fps, csr } = g;
     let mut graph = csr;
@@ -133,7 +139,7 @@ pub(crate) fn scan(
     if spill.mode() == SpillMode::Always {
         // (The fingerprints are of no use to the product: write them out
         // before it is built.)
-        let _ = fps.spill()?;
+        let _ = fps.spill().map_err(ScanErr::OutOfMemory)?;
     }
     let (mut peak, mut err) = ((0, 0), None);
     for (i, (_, f)) in input.props.iter().enumerate() {
@@ -155,9 +161,15 @@ pub(crate) fn scan(
         record_product(peak);
         record_check(&st);
         if let Some(msg) = spill_err {
-            return Err(msg);
+            return Err(ScanErr::OutOfMemory(msg));
         }
-        let Ok(r) = r else { return Err(err.unwrap_or_default()) };
+        let r = match r {
+            Ok(r) => r,
+            Err(tlx_live::Exhausted::Memory) => {
+                return Err(ScanErr::OutOfMemory(err.unwrap_or_else(|| "liveness needs more memory".into())));
+            }
+            Err(tlx_live::Exhausted::Limit) => return Err(ScanErr::Limit(tlx_live::LiveLimitError)),
+        };
         if let Err(cx) = r {
             // (Only now are the fingerprints read, for the nodes of the
             // lasso: the product search did not need them.)
@@ -169,13 +181,13 @@ pub(crate) fn scan(
                     src,
                     edge,
                     stutter: idx + 1 == graph.degree(src),
-                    target_fp: fps.get(t as usize)?,
+                    target_fp: fps.get(t as usize).map_err(ScanErr::OutOfMemory)?,
                     state_pat: graph.state_pat.get(src as usize),
                     action_pat,
                 });
             }
             let first = match steps.first() {
-                Some(step) => Some(fps.get(step.src as usize)?),
+                Some(step) => Some(fps.get(step.src as usize).map_err(ScanErr::OutOfMemory)?),
                 None => None,
             };
             let state_pats = std::mem::take(&mut graph.state_pats);

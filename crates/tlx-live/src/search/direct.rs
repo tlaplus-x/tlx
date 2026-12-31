@@ -221,7 +221,46 @@ pub(super) fn run_part<'a, B: Budget + ?Sized>(
     let seen = vec![0u64; words];
     budget.clear_reserve();
     let (v0, prefix) = prefix(&direct, &s, r, parent, seen);
-    let cycle = s.cycle_at(&scc, r, v0).into_iter().map(|(v, e)| (v, e as u32)).collect();
+    let sparse = reachable < n;
+    let raw_cycle = {
+        let mut guard = |reserve: usize| {
+            if sparse {
+                budget.try_reserve(reachable, kept, reserve)
+            } else {
+                budget.check(reachable, kept, reserve)
+            }
+        };
+        match s.cycle_at_within(&scc, r, v0, &mut guard) {
+            Ok(c) => c,
+            Err(()) => {
+                budget.clear_reserve();
+                stats.search_secs += t0.elapsed().as_secs_f64();
+                return if sparse { Run::Fallback } else { Run::Exhausted };
+            }
+        }
+    };
+    drop(scc);
+    drop(s);
+    drop(direct);
+    budget.clear_reserve();
+    let cycle_bytes = raw_cycle.len().saturating_mul(std::mem::size_of::<(u32, u32)>());
+    let cycle_ok = if cycle_bytes == 0 {
+        true
+    } else if sparse {
+        budget.try_reserve(reachable, kept, cycle_bytes)
+    } else {
+        budget.check(reachable, kept, cycle_bytes)
+    };
+    if !cycle_ok {
+        budget.clear_reserve();
+        stats.search_secs += t0.elapsed().as_secs_f64();
+        return if sparse { Run::Fallback } else { Run::Exhausted };
+    }
+    let mut cycle = Vec::with_capacity(raw_cycle.len());
+    for (v, e) in raw_cycle {
+        cycle.push((v, e as u32));
+    }
+    budget.clear_reserve();
     stats.product_nodes += reachable;
     stats.product_edges += kept;
     stats.search_secs += t0.elapsed().as_secs_f64();

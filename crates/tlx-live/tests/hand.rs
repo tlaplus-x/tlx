@@ -4,7 +4,7 @@ use crate::common::*;
 use tlx_live::{check_lasso, Fairness, Graph, Lasso, Ltl};
 
 fn violated(g: &Graph, prop: &Ltl, fair: &[Fairness]) -> Lasso {
-    let l = check_lasso(g, prop, fair).expect_err("expected a violation");
+    let l = check_lasso(g, prop, fair).expect("not exhausted").expect_err("expected a violation");
     if let Some(err) = lasso_error(g, prop, fair, &l) {
         panic!("invalid counterexample {l:?}: {err}");
     }
@@ -12,7 +12,7 @@ fn violated(g: &Graph, prop: &Ltl, fair: &[Fairness]) -> Lasso {
 }
 
 fn holds(g: &Graph, prop: &Ltl, fair: &[Fairness]) {
-    if let Err(l) = check_lasso(g, prop, fair) {
+    if let Err(l) = check_lasso(g, prop, fair).expect("not exhausted") {
         panic!("unexpected counterexample {l:?}");
     }
     assert!(brute_force(g, prop, fair, 6).is_none());
@@ -47,7 +47,7 @@ fn partial_frontier_has_no_fair_stuttering_behavior() {
     let g = graph(&[0], &[0b10, 0], &[(0, 0, 0), (0, 1, 1)], false);
     let property = eventually(st(0));
     let fair = [wf(1, 0)];
-    assert!(tlx_live::check_lasso_csr(&tlx_live::Csr::from_graph(&g), &property, &fair).is_ok());
+    assert!(tlx_live::check_lasso_csr(&tlx_live::Csr::from_graph(&g), &property, &fair).expect("not exhausted").is_ok());
     // As soon as the target is expanded and admits stuttering without fairness
     // obligations, the same property has a real lasso.
     let closed = graph(&[0], &[0b10, 0], &[(0, 1, 1)], true);
@@ -523,5 +523,169 @@ fn check_size_enforces_action_form_rules_on_spec_and_property_formulas() {
         ("spec_assumption_false_and_invalid_action", not(and(vec![Ltl::False, eventually(act(0))]))),
     ] {
         assert!(tlx_live::check_size(&prop, &[]).is_ok(), "{name} must pass check_size");
+    }
+}
+
+#[test]
+fn spoke_node_obligations_preserved_across_backtracking_in_all_apis() {
+    use tlx_live::{
+        check_concrete, check_lasso_csr_stats, check_size, check_trace, eval_lasso, schedule_checks, schedule_solution_checks, Bits,
+        CheckStats, Csr, Event, Expand, Expansion, Succ, TraceState,
+    };
+
+    // 3-state spoke graph (`x \in {0, 1, 2}`):
+    //   Next == (x = 0 /\ x' \in {1, 2}) \/ (x # 0 /\ x' = 0), plus stutters at all 3 states.
+    // State atoms:
+    //   atom 0: x # 1  (true at states 0, 2; false at state 1)
+    //   atom 1: x # 2  (true at states 0, 1; false at state 2)
+    //   atoms 2..(2 + 2*k): ENABLED A(i), ENABLED B(i) (true in all 3 states)
+    // Action atoms:
+    //   atoms 0..(2*k): A(i), B(i) (never taken on any edge)
+    // Prop == <>[](x # 1) \/ <>[](x # 2) \/ \E i \in 0..k : [](WF_x(A(i)) /\ WF_x(B(i)))
+    // Negated: []<>(x = 1) /\ []<>(x = 2) /\ \A i : (<>[]~WF(A(i)) \/ <>[]~WF(B(i)))
+    // Any violating cycle must visit BOTH spoke states 1 and 2 infinitely often.
+    struct GraphExpand<'a>(&'a Graph);
+    impl Expand for GraphExpand<'_> {
+        type Error = ();
+        fn expand(&mut self, from: u32, idx: u32) -> Result<Expansion, ()> {
+            let s = self.0.edges[from as usize][idx as usize].0;
+            Ok(expansion(self.0, s))
+        }
+    }
+    fn expansion(g: &Graph, s: u32) -> Expansion {
+        let succ = g.edges[s as usize]
+            .iter()
+            .enumerate()
+            .map(|(i, (t, b))| Succ { node: *t, idx: i as u32, bits: g.state_bits[*t as usize].clone(), step: b.clone(), label: i as u32 })
+            .collect();
+        Expansion { conc: s, bits: g.state_bits[s as usize].clone(), succ }
+    }
+
+    let make_prop = |k: u32| {
+        let mut disj = vec![eventually(always(st(0))), eventually(always(st(1)))];
+        for i in 0..k {
+            let a_en = 2 + 2 * i;
+            let b_en = 2 + 2 * i + 1;
+            let a_act = 2 * i;
+            let b_act = 2 * i + 1;
+            disj.push(always(and(vec![wf(a_en, a_act).to_ltl(), wf(b_en, b_act).to_ltl()])));
+        }
+        or(disj)
+    };
+
+    let make_graph = |k: u32, reversed: bool| {
+        let wf_mask: u64 = ((1u64 << (2 * k)) - 1) << 2;
+        let none = Bits::new();
+        let s0_edges = if reversed {
+            vec![(2, none.clone()), (1, none.clone()), (0, none.clone())]
+        } else {
+            vec![(1, none.clone()), (2, none.clone()), (0, none.clone())]
+        };
+        Graph {
+            init: vec![0],
+            state_bits: vec![Bits::from_u64(0b11 | wf_mask), Bits::from_u64(0b10 | wf_mask), Bits::from_u64(0b01 | wf_mask)],
+            edges: vec![s0_edges, vec![(0, none.clone()), (1, none.clone())], vec![(0, none.clone()), (2, none)]],
+        }
+    };
+
+    let verify_cycle = |label: &str, g: &Graph, prop: &Ltl, prefix: &[(u32, u32)], cycle: &[(u32, u32)]| {
+        assert!(!cycle.is_empty(), "{label}: cycle must be non-empty");
+        assert!(cycle.iter().any(|&(s, _)| s == 1), "{label}: cycle {cycle:?} must visit spoke state 1");
+        assert!(cycle.iter().any(|&(s, _)| s == 2), "{label}: cycle {cycle:?} must visit spoke state 2");
+        let states: Vec<&Bits> = prefix.iter().chain(cycle).map(|&(s, _)| &g.state_bits[s as usize]).collect();
+        let steps: Vec<&Bits> = prefix.iter().chain(cycle).map(|&(s, e)| &g.edges[s as usize][e as usize].1).collect();
+        assert!(!eval_lasso(prop, &states, &steps, prefix.len()), "{label}: eval_lasso must confirm cycle {cycle:?} violates prop");
+    };
+
+    for k in [6u32, 7] {
+        let prop = make_prop(k);
+        assert!(check_size(&prop, &[]).is_ok());
+        assert!(schedule_checks([&prop], &[]).is_ok());
+        assert!(schedule_solution_checks([&prop], &[]).is_ok());
+
+        for reversed in [false, true] {
+            let g = make_graph(k, reversed);
+            let csr = Csr::from_graph(&g);
+
+            // 1. Recorded-graph API (`check_lasso_csr_stats`: 64 parts at k=6, 1 compact part at k=7).
+            let mut stats = CheckStats::default();
+            let rec = check_lasso_csr_stats(&csr, &prop, &[], 1, &mut |_, _, _| true, &mut stats)
+                .expect("recorded check must stay within budget")
+                .expect_err("recorded check must report violation");
+            if k == 7 {
+                assert_eq!(stats.parts, 1, "k=7 must use compact single-part PemExpr search");
+            }
+            verify_cycle(&format!("recorded k={k} rev={reversed}"), &g, &prop, &rec.prefix, &rec.cycle);
+
+            // 2. Concrete VIEW/SYMMETRY API (`check_concrete`).
+            let order: [u32; 3] = if reversed { [0, 2, 1] } else { [0, 1, 2] };
+            let mut events = vec![Event::Init { node: 0, conc: 0, bits: g.state_bits[0].clone() }];
+            for s in order {
+                events.push(Event::Next { node: s, exp: expansion(&g, s) });
+            }
+            let conc = check_concrete(&events, &mut GraphExpand(&g), &prop, &[])
+                .expect("no expansion errors")
+                .expect_err("concrete check must report violation");
+            let c_prefix: Vec<(u32, u32)> = conc.prefix.iter().map(|s| (s.node, s.label)).collect();
+            let c_cycle: Vec<(u32, u32)> = conc.cycle.iter().map(|s| (s.node, s.label)).collect();
+            verify_cycle(&format!("concrete k={k} rev={reversed}"), &g, &prop, &c_prefix, &c_cycle);
+
+            // 3. Simulation trace API (`check_trace` on `0,1,0,2,0` and `0,2,0,1,0`).
+            let seq: [u32; 5] = if reversed { [0, 2, 0, 1, 0] } else { [0, 1, 0, 2, 0] };
+            let trace: Vec<TraceState> = seq
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| {
+                    let edge_idx = if i == 0 {
+                        0
+                    } else {
+                        let prev_s = seq[i - 1];
+                        g.edges[prev_s as usize].iter().position(|(t, _)| *t == s).unwrap() as u32
+                    };
+                    TraceState {
+                        node: s,
+                        conc: i as u32,
+                        bits: g.state_bits[s as usize].clone(),
+                        stutter: Bits::new(),
+                        step: Bits::new(),
+                        label: edge_idx,
+                    }
+                })
+                .collect();
+            let tr = check_trace(&trace, &prop, &[]).expect("trace check stays within budget").expect("trace check must report violation");
+            let map_step = |step: &tlx_live::CStep| -> (u32, u32) {
+                let s = step.node;
+                let edge =
+                    if step.label == u32::MAX { g.edges[s as usize].iter().position(|(t, _)| *t == s).unwrap() as u32 } else { step.label };
+                (s, edge)
+            };
+            let t_prefix: Vec<(u32, u32)> = tr.prefix.iter().map(map_step).collect();
+            let t_cycle: Vec<(u32, u32)> = tr.cycle.iter().map(map_step).collect();
+            verify_cycle(&format!("trace k={k} rev={reversed}"), &g, &prop, &t_prefix, &t_cycle);
+        }
+    }
+
+    // 4. Separate weak-fairness disabling spokes: WF(0) disabled ONLY at state 1,
+    //    WF(1) disabled ONLY at state 2 (neither action is ever taken). A fair cycle
+    //    violating `FALSE` must visit both spoke states 1 and 2 in either edge order.
+    let fair = [wf(0, 0), wf(1, 1)];
+    for reversed in [false, true] {
+        let none = Bits::new();
+        let s0_edges = if reversed {
+            vec![(2, none.clone()), (1, none.clone()), (0, none.clone())]
+        } else {
+            vec![(1, none.clone()), (2, none.clone()), (0, none.clone())]
+        };
+        let g = Graph {
+            init: vec![0],
+            // state 0: both WF(0) and WF(1) enabled (bits 0b11)
+            // state 1: WF(0) disabled, WF(1) enabled (bits 0b10)
+            // state 2: WF(0) enabled, WF(1) disabled (bits 0b01)
+            state_bits: vec![Bits::from_u64(0b11), Bits::from_u64(0b10), Bits::from_u64(0b01)],
+            edges: vec![s0_edges, vec![(0, none.clone()), (1, none.clone())], vec![(0, none.clone()), (2, none)]],
+        };
+        let l = violated(&g, &Ltl::False, &fair);
+        assert!(l.cycle.iter().any(|&(s, _)| s == 1), "WF spoke rev={reversed}: cycle {:?} missing state 1", l.cycle);
+        assert!(l.cycle.iter().any(|&(s, _)| s == 2), "WF spoke rev={reversed}: cycle {:?} missing state 2", l.cycle);
     }
 }
