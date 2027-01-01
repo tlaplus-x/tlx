@@ -866,3 +866,180 @@ fn higher_order_const_level_folding_and_negative_controls_match_tlc() {
     let dir_ff = tlx_testkit::TempDir::with_spec("lco-ho-fair-false", tla_fair, "SPECIFICATION SpecFalse\nPROPERTY Prop\n");
     assert_modes("ho_fair_false", &dir_ff, 13, "Temporal property Prop was violated.");
 }
+
+const GUARDED_MODES: &[(&str, &[&str], &[(&str, &str)], bool)] = &[
+    ("tlc-interp", &["-tlc", "-interp", "-workers", "1", "-deadlock"], &[], true),
+    ("tlc-compile", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[], true),
+    ("tlc-closure", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_NO_NATIVE", "1"), ("TLX_PRERUN_REUSE", "0")], true),
+    ("tlc-jit", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_JIT", "only"), ("TLX_PRERUN_REUSE", "0")], true),
+    ("tlc-paranoid", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_PARANOID", "1")], true),
+    ("default-interp", &["-interp", "-deadlock"], &[], false),
+    ("default-compile", &["-compile", "-deadlock"], &[], false),
+    ("default-closure", &["-compile", "-deadlock"], &[("TLX_NO_NATIVE", "1"), ("TLX_PRERUN_REUSE", "0")], false),
+    ("default-paranoid", &["-compile", "-deadlock"], &[("TLX_PARANOID", "1")], false),
+];
+
+fn assert_guarded_modes(
+    label: &str,
+    dir: &Path,
+    expected_code: i32,
+    required: &[&str],
+    forbidden: &[&str],
+    tlc_counts: Option<(&str, &str)>,
+) {
+    for &(mode, args, envs, is_tlc) in GUARDED_MODES {
+        let out = check(dir, args, envs);
+        let text = out.text();
+        assert_eq!(out.code, expected_code, "{label} ({mode}): unexpected exit code\n{text}");
+        for &needle in required {
+            assert!(text.contains(needle), "{label} ({mode}): missing {needle:?}\n{text}");
+        }
+        for &needle in forbidden {
+            assert!(!text.contains(needle), "{label} ({mode}): unexpected {needle:?}\n{text}");
+        }
+        if is_tlc {
+            if let Some((counts, depth)) = tlc_counts {
+                assert!(text.contains(counts), "{label} ({mode}): missing counts {counts:?}\n{text}");
+                assert!(text.contains(depth), "{label} ({mode}): missing depth {depth:?}\n{text}");
+            }
+        }
+    }
+}
+
+fn guarded_counter_spec(fair: bool, extra: &str, prop: &str) -> (String, &'static str) {
+    let spec_line = if fair { "Spec == Init /\\ [][Next]_x /\\ WF_x(Next)" } else { "Spec == Init /\\ [][Next]_x" };
+    let tla = format!(
+        "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\n\
+         Init == x = 0\n\
+         Next == (x < 3 /\\ x' = x + 1) \\/ UNCHANGED x\n\
+         {spec_line}\n\
+         {extra}\n\
+         Prop == {prop}\n====\n"
+    );
+    (tla, "SPECIFICATION Spec\nPROPERTY Prop\n")
+}
+
+#[test]
+fn guarded_const_operands_in_liveness_state_predicates_follow_demand() {
+    let ok = "Model checking completed. No error has been found.";
+    let counts_4 = Some(("8 states generated, 4 distinct states found", "The depth of the complete state graph search is 4."));
+    let counts_1 = Some(("1 states generated, 1 distinct states found", "The depth of the complete state graph search is 1."));
+
+    // 1. Reported 4-state reproducer, CASE control, and syntactic/logical perturbations pass with fairness
+    //    and agree with TLC's 8 generated / 4 distinct / depth 4 counts under `-tlc -workers 1`.
+    let pass_cases: &[(&str, &str, &str)] = &[
+        ("repro_if", "", "<>(IF x > 5 THEN Head(<<>>) = 1 ELSE x = 3)"),
+        ("case_control", "", "<>(CASE x > 5 -> Head(<<>>) = 1 [] OTHER -> x = 3)"),
+        ("reversed_guard", "", "<>(IF 5 < x THEN Head(<<>>) = 1 ELSE x = 3)"),
+        ("let_outer", "", "LET k == 5 IN <>(IF x > k THEN Head(<<>>) = 1 ELSE x = 3)"),
+        ("let_inner", "", "<>(LET bad == Head(<<>>) = 1 IN IF x > 5 THEN bad ELSE x = 3)"),
+        ("param_k", "Wrap(k) == <>(IF x > k THEN Head(<<>>) = 1 ELSE x = 3)", "Wrap(5)"),
+        ("param_p", "Wrap(P) == <>(P)", "Wrap(IF x > 5 THEN Head(<<>>) = 1 ELSE x = 3)"),
+        ("param_pred", "Pred(k) == IF x > k THEN Head(<<>>) = 1 ELSE x = 3", "<>(Pred(5))"),
+        ("div0_arm", "", "<>(IF x > 5 THEN (1 \\div 0 = 1) ELSE x = 3)"),
+        ("and_guard_or_goal", "", "<>((x > 5 /\\ Head(<<>>) = 1) \\/ x = 3)"),
+        ("dual_or_guard", "", "<>(x <= 5 \\/ Head(<<>>) = 1)"),
+        ("implies_guard", "", "<>(x > 5 => Head(<<>>) = 1)"),
+        ("not_and_guard", "", "<>(~(x > 5 /\\ Head(<<>>) = 1) /\\ x = 3)"),
+        ("const_false_if", "", "<>(IF FALSE THEN Head(<<>>) = 1 ELSE x = 3)"),
+        ("false_short_bad_if", "", "<>((FALSE /\\ (IF (1 \\div 0 = 0) THEN FALSE ELSE x = 3)) \\/ x = 3)"),
+    ];
+    for &(label, extra, prop) in pass_cases {
+        let (tla, cfg) = guarded_counter_spec(true, extra, prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-guard-ok-{label}"), &tla, cfg);
+        assert_guarded_modes(label, &dir, 0, &[ok], &[], counts_4);
+    }
+
+    // 2. Without fairness, the reproducer reports a genuine stuttering violation (matching CASE control).
+    let (tla_nofair, cfg_nofair) = guarded_counter_spec(false, "", "<>(IF x > 5 THEN Head(<<>>) = 1 ELSE x = 3)");
+    let dir_nofair = tlx_testkit::TempDir::with_spec("lco-guard-nofair", &tla_nofair, cfg_nofair);
+    assert_guarded_modes("repro_nofair", &dir_nofair, 13, &["Temporal property Prop was violated.", "Stuttering"], &[], counts_4);
+
+    // 3. Safe replacement targeting unreachable 4 violates liveness even with fairness.
+    let (tla_unreach, cfg_unreach) = guarded_counter_spec(true, "", "<>(IF x > 5 THEN Head(<<>>) = 1 ELSE x = 4)");
+    let dir_unreach = tlx_testkit::TempDir::with_spec("lco-guard-unreach4", &tla_unreach, cfg_unreach);
+    assert_guarded_modes("unreach_4", &dir_unreach, 13, &["Temporal property Prop was violated."], &[], counts_4);
+
+    // 4. Reachable guards evaluate the deferred operand at runtime and report Head (exit 255, 1/1/1).
+    let reachable_cases: &[(&str, &str, &str)] = &[
+        ("reach_if", "", "<>(IF x = 0 THEN Head(<<>>) = 1 ELSE x = 3)"),
+        ("reach_case_ctrl", "", "<>(CASE x = 0 -> Head(<<>>) = 1 [] OTHER -> x = 3)"),
+        ("reach_and", "", "<>((x = 0 /\\ Head(<<>>) = 1) \\/ x = 3)"),
+        ("reach_or", "", "<>(x # 0 \\/ Head(<<>>) = 1)"),
+        ("reach_implies", "", "<>(x = 0 => Head(<<>>) = 1)"),
+        ("reach_param_k", "Wrap(k) == <>(IF x = k THEN Head(<<>>) = 1 ELSE x = 3)", "Wrap(0)"),
+    ];
+    for &(label, extra, prop) in reachable_cases {
+        let (tla, cfg) = guarded_counter_spec(true, extra, prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-guard-reach-{label}"), &tla, cfg);
+        assert_guarded_modes(label, &dir, 255, &["Head"], &[], counts_1);
+    }
+
+    // 5. Earlier unconditional startup errors remain first ahead of later guarded/reachable Head errors.
+    let earlier_cases: &[(&str, &str)] = &[
+        ("earlier_and_reach_if", "<>((1 \\div 0 = 0) /\\ (IF x = 0 THEN Head(<<>>) = 1 ELSE x = 3))"),
+        ("earlier_and_bad_guard", "<>((1 \\div 0 = 0) /\\ (IF Head(<<>>) = 1 THEN FALSE ELSE x = 3))"),
+        ("earlier_in_if_cond", "<>(IF ((1 \\div 0 = 0) /\\ x > 5) THEN Head(<<>>) = 1 ELSE x = 3)"),
+    ];
+    for &(label, prop) in earlier_cases {
+        let (tla, cfg) = guarded_counter_spec(true, "", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-guard-early-{label}"), &tla, cfg);
+        assert_guarded_modes(label, &dir, 75, &["\\div"], &["Head"], None);
+    }
+
+    // 6. Empty Init: guarded operands pass; unconditionally required operands and selected constant
+    //    arms still fail at startup (exit 75).
+    let (tla_empty_ok, cfg_empty_ok) = spec("", r"x \in {}", "<>(IF x > 5 THEN Head(<<>>) = 1 ELSE x = 3)");
+    let dir_empty_ok = tlx_testkit::TempDir::with_spec("lco-guard-empty-ok", &tla_empty_ok, cfg_empty_ok);
+    assert_guarded_modes("empty_init_guarded", &dir_empty_ok, 0, &[ok], &[], None);
+
+    let empty_err_cases: &[(&str, &str, &str, &[&str])] = &[
+        ("empty_const_true_if", "<>(IF TRUE THEN Head(<<>>) = 1 ELSE x = 3)", "Head", &[]),
+        ("empty_nested_true_if", "<>(TRUE /\\ (IF TRUE THEN Head(<<>>) = 1 ELSE x = 3))", "Head", &[]),
+        ("empty_true_and_head", "<>(TRUE /\\ Head(<<>>) = 1 /\\ x = 3)", "Head", &[]),
+        ("empty_false_or_head", "<>(FALSE \\/ Head(<<>>) = 1 \\/ x = 3)", "Head", &[]),
+        ("empty_true_imp_head", "<>(TRUE => (Head(<<>>) = 1 /\\ x = 3))", "Head", &[]),
+        ("empty_earlier_div0", "<>((1 \\div 0 = 0) /\\ (IF x > 5 THEN Head(<<>>) = 1 ELSE x = 3))", "\\div", &["Head"]),
+    ];
+    for &(label, prop, want, forbid) in empty_err_cases {
+        let (tla, cfg) = spec("", r"x \in {}", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-guard-empty-err-{label}"), &tla, cfg);
+        assert_guarded_modes(label, &dir, 75, &[want], forbid, None);
+    }
+}
+
+#[test]
+fn action_atom_nested_state_subformulas_keep_startup_const_checks() {
+    let ok = "Model checking completed. No error has been found.";
+    let counts_1 = Some(("2 states generated, 1 distinct states found", "The depth of the complete state graph search is 1."));
+
+    // 1. State-only subformulas nested inside an ActionAtom keep TLC's unconditional startup checks
+    //    for both non-empty and empty Init (exit 75 with Head).
+    let mixed_action_cases: &[(&str, &str)] = &[
+        ("act_and_imp", "[]<>(LET d == 0 IN (x' = x /\\ (x # 0 => Head(<<>>) = 1)))"),
+        ("act_if_imp", "[]<>(LET d == 0 IN (IF x' = x THEN (x # 0 => Head(<<>>) = 1) ELSE TRUE))"),
+        ("act_and_if", "[]<>(LET d == 0 IN (x' = x /\\ (IF x > 5 THEN Head(<<>>) = 1 ELSE x = 3)))"),
+        ("act_const_true_if", "[]<>(LET d == 0 IN (x' = x /\\ (IF TRUE THEN Head(<<>>) = 1 ELSE x = 0)))"),
+    ];
+    for &(init_label, init) in &[("nonempty", "x = 0"), ("empty", r"x \in {}")] {
+        for &(label, prop) in mixed_action_cases {
+            let (tla, cfg) = spec("", init, prop);
+            let dir = tlx_testkit::TempDir::with_spec(&format!("lco-actmix-{init_label}-{label}"), &tla, cfg);
+            assert_guarded_modes(&format!("{init_label}_{label}"), &dir, 75, &["Head"], &[], None);
+        }
+    }
+
+    // 2. Constant-guard arm selection inside an ActionAtom still skips the untaken arm.
+    let (tla_skip, cfg_skip) = spec("", "x = 0", "[]<>(LET d == 0 IN (x' = x /\\ (IF FALSE THEN Head(<<>>) = 1 ELSE x = 0)))");
+    let dir_skip = tlx_testkit::TempDir::with_spec("lco-actmix-const-false-skip", &tla_skip, cfg_skip);
+    assert_guarded_modes("act_const_false_skip", &dir_skip, 0, &[ok], &[], counts_1);
+
+    // 3. Standalone state-atom control with the identical implication passes on both Init shapes.
+    let (tla_st_ne, cfg_st_ne) = spec("", "x = 0", "[]<>(x # 0 => Head(<<>>) = 1)");
+    let dir_st_ne = tlx_testkit::TempDir::with_spec("lco-actmix-state-ctrl-ne", &tla_st_ne, cfg_st_ne);
+    assert_guarded_modes("state_ctrl_nonempty", &dir_st_ne, 0, &[ok], &[], counts_1);
+
+    let (tla_st_em, cfg_st_em) = spec("", r"x \in {}", "[]<>(x # 0 => Head(<<>>) = 1)");
+    let dir_st_em = tlx_testkit::TempDir::with_spec("lco-actmix-state-ctrl-em", &tla_st_em, cfg_st_em);
+    assert_guarded_modes("state_ctrl_empty", &dir_st_em, 0, &[ok], &[], None);
+}
