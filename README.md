@@ -240,66 +240,46 @@ that application:
 2. **State projections (default-mode Class-A and `-optimize`).** Installs a certified `VIEW` key
    while keeping concrete states and transitions intact for counterexample replay; each certificate
    proves initialization, successor correspondence, observations, counterexample lifting and
-   deadlock preservation. Default mode applies the Class-A machine-integer-preserving subset
-   (`unobserved-state-projection`, merge-witnessed `phase-field-projection`, merge-witnessed
-   `message-count-projection`, statically
-   `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`; disabled by
-   `-noproject`); `-optimize` adds mathematical-integer threshold saturation and the heavier
-   structural projections below:
-   - *Message-count projection:* [projects sender-anonymous message buffers](proofs/msg_count/README.md)
-     (`SUBSET Elem` or `[Idx -> SUBSET Elem]` bounded inductively by a monotone pool) to per-tag
-     bucket cardinalities (`MessageCountCertificate.lean` standalone, and
-     `MessageCountSymCertificate.lean` composed with automatic or declared `.cfg` symmetry) for
-     safety, constrained safety, and `WF`/`SF` fair temporal liveness.
-   - *Inductively derived state & sequential composition:* [eliminates inductively determined](proofs/derived/README.md)
-     compound variables, keyed maps, and fixed-schema record fields (`DerivedStateCertificate.lean`),
-     and composes `DerivedState -> Erasure -> PhaseField -> OrbitQuotient` sequentially into one
-     projected `VIEW` and one composed Lean certificate (`GeneratedSequentialProjection` /
-     `GeneratedSequentialSymmetry`), including over active declared `.cfg` `SYMMETRY` and
-     `IdentityTuple` `VIEW`s.
-   - *Unobserved variables:* erases dead variables with literal/copy/frame updates (and can
-     [compose with equivariant symmetry](proofs/symmetry/README.md) through one shared source model as
-     `ErasedEquivCertificate`).
-   - *Phase-dependent fields:* [erases record, map-of-records, or parallel companion slots](proofs/field/README.md)
-     in phases where they are overwritten before their next use, with Lean-checked finite liveness
-     and phase-indexed observation tables (and composes with automatic equivariant symmetry over
-     one shared source model as `FieldSymCertificate`).
-   - *Sequence lengths:* merges sequences when every consumer depends only on current lengths.
-   - *Ordered allocation and live versions:* reduces scalar or fixed nested allocation frontiers
-     ([nested allocation example](proofs/ordered/README.md), 13 states across two families) and
-     immutable version tables ([LiveVersions.tla](proofs/ordered/LiveVersions.tla), 89 states).
-   - *Finite history summaries and relative ages:* summarizes append-only event histories over
-     finite domains including prefix-predicate feedback ([history example](proofs/history/README.md),
-     6 states), caps relative timestamp ages ([age example](proofs/age/README.md), 4 states),
-     and combines supported age and history reductions (15 states; 113 states with two slots and
-     age-filtered sets; 135 states in [DependentHistory.tla](proofs/age/DependentHistory.tla)
-     with dynamic filter domains and dependent transfers).
-   - *Threshold counters:* [saturates scalar or fixed-domain](proofs/counter/README.md) monotone and
-     resettable natural counters at `min(c, K)` in the `VIEW` when every read is a threshold
-     comparison (`ThresholdCounterCertificate`), keeping concrete un-capped counter values in traces
-     (forgetting a monotone counter no accepted predicate reads, `K = 0`, and composing with
-     automatic equivariant symmetry as `ThresholdSymCertificate` over one shared source model).
-   - *Well-founded tau-confluence and right-mover prioritization:* [prioritizes deterministic
-     confluent and right-moving](proofs/confluence/README.md) `Next` disjuncts over unconstrained
-     and constrained safety models (`ConfluenceCertificate`, `ConfluenceSymCertificate`),
-     supporting 1D/2D/3D flattened slots, associative-commutative `SetUnion` writes with
-     upward-monotone set guards and anti-monotone set invariants, and composing with full-product,
-     subgroup, declared `.cfg` `SYMMETRY`, and sort-separated `Int` scalarset symmetry.
-   - *Zero-regress sweep-line progress measures:* [synthesizes and certifies](proofs/sweepline/README.md)
-     monotonic non-negative progress measures (`SweepLineCertificate`, over scalar counters, record
-     fields, 1D/2D map sums, append-only set cardinalities, and growing function/bag domain
-     cardinalities) under `-optimize` (unless `-noproject` is passed), evicting closed `FpSet`
-     strata at each progress barrier while preserving safety verdicts, genuine concrete
-     counterexamples (not necessarily shortest or the same first violation as plain BFS), and
-     completed-search counts over the same underlying graph, and composing orthogonally with
-     symmetry and `VIEW`-compatible projections.
-   - *Guard-based stubborn sets and BFS sleep-set POR:* [synthesizes and certifies](proofs/por/README.md)
-     guard-based NES stubborn sets, multi-arrival BFS sleep-set propagation, and the parallel GSEA
-     Open/Closed cycle proviso (`StubbornPorCertificate`, over `<= 64` ground actions with
-     fine-grained guarded-prefix action splitting, 2D/3D disjoint slots, commutative `SetUnion`,
-     and `SetHasTag` NES precision) under `-optimize` (unless `-noproject` is passed), reducing
-     both generated transitions and intermediate distinct states while preserving safety and
-     deadlock verdicts and composing orthogonally with certified symmetry and state projections.
+   deadlock preservation. In the default mode (without `-tlc` or `-noproject`), eligible runs
+   apply the Class-A machine-integer-preserving certified rules:
+   `unobserved-state-projection` (safety and temporal), merge-witnessed `phase-field-projection`,
+   a derived fixed-schema record field (even a constant one) or a state-dependent
+   compound/heap-allocated whole variable (`derived-state-projection`, installed standalone only
+   after state-merging projections and `tau-confluence` decline; unchanged constant and
+   scalar-only derived whole variables do not install it standalone), the sequential
+   `DerivedState -> Erasure -> PhaseField` composition
+   `sequential-state-projection` (with the same merge-witness gate when phase-field is the only
+   state-merging stage), merge-witnessed `message-count-projection` (including certified
+   composition with automatic or declared `.cfg` symmetry), statically `i32`-bounded
+   `threshold-counter-projection`, and `tau-confluence-prioritization`. `-tlc` disables all
+   automatic reductions; `-noproject` disables the default-mode projections while keeping
+   automatic symmetry active, and with `-optimize` also skips synthesis of the two orthogonal
+   runtime stages named below. See
+   [usage.md](docs/usage.md#64-certified-state-projections--optimize-and-tlx-optimize) for the
+   user-facing rule order, [reductions.md](docs/reductions.md#13-classes) for the default-mode
+   guarantee contract, [optimization.md](docs/optimization.md#inductively-derived-state-and-sequential-composition)
+   for derived-state gates and examples ([proofs/derived/README.md](proofs/derived/README.md)),
+   and [configuration.md](docs/configuration.md#command-line-options-tlx-check-spectla-options)
+   for `-noproject`, `-tlc` and `-optimize` option interactions. Projections compose with
+   automatic or declared `.cfg` symmetry when certified and otherwise race automatic symmetry on
+   a bounded probe so they do not displace a stronger symmetry group.
+
+   `-optimize` opts into the full projection suite: it extends eligible subsets of the rules
+   above and adds mathematical-integer `threshold-counter-projection` saturation (which may
+   eliminate eventual 32-bit overflow under [compat.md](docs/compat.md) section 0), relative ages
+   and finite history summaries (including their supported combination), sequence lengths, scalar
+   or fixed-nested ordered allocation and immutable live versions, plus the orthogonal
+   `sweep-line-progress` progress measures and `stubborn-por` guard-based stubborn sets and BFS
+   sleep-set POR. Certification is not a state-count promise: omitting a coordinate does not by
+   itself guarantee fewer distinct states (standalone `derived-state-projection` is an exact
+   reachable bijection and preserves the reachable state count), and unsupported candidates stay
+   unapplied. See the [proof coverage table](docs/optimization.md#proof-coverage) for each
+   certificate and its scope; per-family examples include
+   [message count](proofs/msg_count/README.md), [phase fields](proofs/field/README.md),
+   [relative ages](proofs/age/README.md), [history](proofs/history/README.md),
+   [ordered allocation](proofs/ordered/README.md), [threshold counters](proofs/counter/README.md),
+   [confluence](proofs/confluence/README.md), [sweep-line](proofs/sweepline/README.md), and
+   [POR](proofs/por/README.md).
 3. **[Counter export](proofs/counter/README.md) (`tlx optimize`).** Emits closed Lean proofs
    for each actual cleanup and threshold-saturation pass plus their composition. The generated
    finite model can be checked separately; export does not itself check safety.
@@ -312,19 +292,21 @@ Unsupported candidates stay unapplied; another certified rule may still apply. E
 `-tlc` and `-noautosymmetry` and enlarged only under a connected certificate otherwise.
 See [the coverage inventory](docs/optimization.md#proof-coverage).
 
-Optimized checking and certified automatic symmetry always write standalone Lean
+Automatic reductions and optimized checking always write standalone Lean
 (cached under `~/.cache/tlx/proofs/<hash>/Optimization.lean` or `-proofdir`, plus
 `<hash>/<idx>_<rule>.lean` siblings in the same bundle directory when orthogonal stages compose)
 and print the path(s); they never invoke Lean. If `-optimize` finds no certified rule, the file
 records that no reduction was applied.
 Development of a new or changed reduction requires explicit Lean verification, an axiom
-audit and negative tests. Verification is optional during ordinary checking.
+audit and negative tests. Ordinary checking does not verify the emitted certificate.
 
 The certificates prove preservation of a parametric rule model. TLA+/HIR lowering,
 domain and totality analysis, the emitted runtime key and backend execution remain
 trusted; these are not proofs of the input model's safety or state count. Accepted
-allocation and relative-age reductions use [mathematical integer semantics](docs/compat.md#0-the-three-tiers);
-runtime arithmetic stays checked. Concrete values remain available in counterexamples.
+`-optimize` allocation, relative-age, and unbounded threshold-counter reductions use
+[mathematical integer semantics](docs/compat.md#0-the-three-tiers); default mode and `-tlc`
+preserve exact 32-bit machine-integer overflow verdicts, and runtime arithmetic stays checked.
+Concrete values remain available in counterexamples.
 The [Lean coverage description](docs/optimization.md#lean-output-for-checking) explains
 verification; the [blob case study](proofs/blob/README.md) supplies a manual protocol proof.
 
