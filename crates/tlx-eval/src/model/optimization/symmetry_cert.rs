@@ -387,13 +387,6 @@ impl InterpModel {
         self.augmented_symmetry_certificate_with_spec(combined).map(|(cert, _)| cert)
     }
 
-    pub fn augmented_symmetry_certificate_with_layout(
-        &self,
-        combined: &[tlx_sema::optimize::SymGroup],
-    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        self.augmented_symmetry_certificate_with_spec(combined).map(|(cert, layouts)| (cert, layouts.var_layouts))
-    }
-
     pub(in crate::model) fn augmented_symmetry_certificate_with_spec(
         &self,
         combined: &[tlx_sema::optimize::SymGroup],
