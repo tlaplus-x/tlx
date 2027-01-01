@@ -7,18 +7,20 @@
 //! - General runtime purity/memoization callers require structural constancy
 //!   across every child of `Apply`, including unapplied `OpArg` / `Lambda`
 //!   arguments and formal operator parameters.
-//! - During temporal translation, TLC applies a two-step check to non-recursive
+//! - During temporal translation, TLC applies a two-part check to non-recursive
 //!   user operator applications `Op(args)`:
-//!   1. Bind `args` into `env2` and check the body along the propositional
+//!   1. Check `getLevelBound(Op(args), env) == 0` purely syntactically first
+//!      (so non-constant calls never speculatively probe an `IF` guard inside
+//!      the callee body): unapplied `OpArg` / `Lambda` arguments to user
+//!      operators contribute level `0`, 0-ary expression arguments are walked
+//!      in `env`, and `Op`'s body (including `LET` definitions) is checked
+//!      without rebinding `Op`'s formal parameters (`Env::EMPTY` with unbound
+//!      formal parameters allowed for module-level definitions, or lexical
+//!      `env` for `LET` definitions).
+//!   2. Bind `args` into `env2` and check the body along the propositional
 //!      `astToLive` spine (`LET` stripped, `/\`, `\/`, `~`, `=>`, `IF`, empty
 //!      constant quantifiers, and nested non-recursive operator calls — never
 //!      `<=>` or non-propositional operators).
-//!   2. Only when Step 1 is constant-level, check `getLevelBound(Op(args), env) == 0`:
-//!      unapplied `OpArg` / `Lambda` arguments to user operators contribute
-//!      level `0`, 0-ary expression arguments are walked in `env`, and `Op`'s
-//!      body (including `LET` definitions) is checked without rebinding `Op`'s
-//!      formal parameters (`Env::EMPTY` with unbound formal parameters allowed
-//!      for module-level definitions, or lexical `env` for `LET` definitions).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -49,10 +51,7 @@ const MAX_OP_CHASE: usize = 64;
 /// non-temporal, and deterministic/effect-free under TLC's
 /// `Liveness.astToLive` / `astToLiveAppl` + `getLevelBound` contract.
 pub(super) fn liveness_is_constant_in(ip: &Arc<Interp>, e: &Expr, env: &Env) -> EResult<bool> {
-    if ip.is_constant_in(e, env) {
-        return Ok(true);
-    }
-    ConstChecker::new(ip).is_const(e, env, 0)
+    ConstChecker::new(ip).is_liveness_const(e, env, 0)
 }
 
 /// Evaluate a non-temporal `IF` condition in `Ctx::NONE` (TLC `OPCODE_ite`):
@@ -73,15 +72,73 @@ pub(super) fn eval_const_if_cond(ip: &Arc<Interp>, cond: &Expr, env: &Env) -> ER
     Ok(ip.without_effects(|| ip.eval_bool(cond, env, &Ctx::NONE)).ok())
 }
 
-/// `Liveness.astToLiveAppl` visits propositional children under `/\`, `\/`,
-/// `~`, `=>`, `LET`, and `IF` before collapsing a state- or action-level
-/// formula into one `LNStateAST` / `LNAction`, so a constant boolean child
-/// there can fail at startup even when no initial state exists. `<=>`
-/// (`OPCODE_equiv`) is not in TLC's propositional switch, and 0-ary
-/// call-by-name `Local` thunks (`LazyValue`) collapse directly by level
-/// without recursing `astToLiveAppl` into their body. Do not descend into
-/// `Local` thunks, `<=>`, `CASE`, `CHOOSE`, or operator calls.
+/// Fold a non-temporal action-free formula when it is liveness-constant;
+/// otherwise check its demanded constant subformulas (reusing the same
+/// `ConstChecker` memo/budget) and return `Ok(None)` so the caller retains it
+/// as a `StateAtom`.
+pub(super) fn eval_const_state_or_check_demand(ip: &Arc<Interp>, e: &Expr, env: &Env) -> EResult<Option<bool>> {
+    let mut checker = ConstChecker::new(ip);
+    if checker.is_liveness_const(e, env, 0)? {
+        return Ok(Some(ip.eval_bool(e, env, &Ctx::NONE)?));
+    }
+    checker.check_non_const_state_demand(e, env, 0)?;
+    Ok(None)
+}
+
+/// Check constant propositional subformulas before collapsing a non-temporal
+/// state- or action-level formula into one `StateAtom` / `ActionAtom`.
+///
+/// Inside state-level predicates (`try_is_action_free_in == true`), follow
+/// ordinary left-to-right evaluation demand for `IF`, `/\`, `\/`, `~`, `=>`,
+/// and `LET`: evaluate demanded constant operands directly (preserving startup
+/// errors and error order) and stop as soon as a guard or prior operand is
+/// state-dependent so conditionally skipped constant operands are deferred
+/// until runtime evaluation needs them (`compat.md` D-42).
+///
+/// Inside action-level predicates (`try_is_action_free_in == false`), preserve
+/// TLC's unconditional child traversal under `/\`, `\/`, `~`, `=>`, `LET`, and
+/// `IF`. In both cases, do not descend into `Local` thunks, `<=>`, `CASE`,
+/// `CHOOSE`, or operator calls.
 pub(super) fn check_constant_subformulas(ip: &Arc<Interp>, e: &Expr, env: &Env, depth: u32) -> EResult<()> {
+    if depth >= MAX_EXPANSION_DEPTH || tlx_base::stack::low() {
+        return Err(crate::depth::error(e.span));
+    }
+    if try_is_action_free_in(ip, e, env)? {
+        ConstChecker::new(ip).check_state_const_demand(e, env, depth)?;
+        return Ok(());
+    }
+    check_action_const_subformulas(ip, e, env, depth)
+}
+
+/// Check constant subformulas of a non-temporal `IF` whose guard already
+/// returned `Ok(None)` from [`eval_const_if_cond`], returning `true` iff the
+/// whole `IF` is action-free (state-level).
+///
+/// For state-level `IF`s, `cond` is already known to be non-constant and
+/// un-folded: inspect only `cond`'s demanded prefix without re-probing `cond`
+/// speculatively, and only inspect the selected arm if demand fixes the guard.
+/// Action-level `IF`s preserve existing unconditional startup checks across all
+/// three children (including state-only subformulas nested inside the action).
+pub(super) fn check_unfolded_if_subformulas(ip: &Arc<Interp>, e: &Expr, cond: &Expr, then: &Expr, els: &Expr, env: &Env) -> EResult<bool> {
+    if try_is_action_free_in(ip, e, env)? {
+        let mut checker = ConstChecker::new(ip);
+        if let Some(b) = checker.check_non_const_state_demand(cond, env, 1)? {
+            checker.check_state_const_demand(if b { then } else { els }, env, 1)?;
+        }
+        return Ok(true);
+    }
+    for x in [cond, then, els] {
+        check_action_const_subformulas(ip, x, env, 1)?;
+    }
+    Ok(false)
+}
+
+/// Unconditionally traverse constant propositional subformulas inside an
+/// action-level predicate (`ActionAtom`) matching TLC's `Liveness.astToLiveAppl`:
+/// evaluate whole constant-level children directly, follow the selected arm of
+/// a constant `IF` guard, and keep the action policy through all recursive
+/// children (never switching a state-only child into state-atom demand).
+fn check_action_const_subformulas(ip: &Arc<Interp>, e: &Expr, env: &Env, depth: u32) -> EResult<()> {
     if depth >= MAX_EXPANSION_DEPTH || tlx_base::stack::low() {
         return Err(crate::depth::error(e.span));
     }
@@ -89,19 +146,25 @@ pub(super) fn check_constant_subformulas(ip: &Arc<Interp>, e: &Expr, env: &Env, 
         ip.eval_bool(e, env, &Ctx::NONE)?;
         return Ok(());
     }
+    let next = depth + 1;
     match &*e.kind {
-        ExprKind::And(xs) | ExprKind::Or(xs) | ExprKind::Builtin { op: B::Not | B::Implies, args: xs } => {
+        ExprKind::And(xs) | ExprKind::Or(xs) => {
             for x in xs {
-                check_constant_subformulas(ip, x, env, depth)?;
+                check_action_const_subformulas(ip, x, env, next)?;
             }
         }
-        ExprKind::Let { body, .. } => check_constant_subformulas(ip, body, env, depth)?,
+        ExprKind::Builtin { op: op @ (B::Not | B::Implies), args: xs } if ip.builtin_override(*op).is_none() => {
+            for x in xs {
+                check_action_const_subformulas(ip, x, env, next)?;
+            }
+        }
+        ExprKind::Let { body, .. } => check_action_const_subformulas(ip, body, env, next)?,
         ExprKind::If { cond, then, els } => {
             if let Some(b) = eval_const_if_cond(ip, cond, env)? {
-                check_constant_subformulas(ip, if b { then } else { els }, env, depth)?;
+                check_action_const_subformulas(ip, if b { then } else { els }, env, next)?;
             } else {
                 for x in [cond, then, els] {
-                    check_constant_subformulas(ip, x, env, depth)?;
+                    check_action_const_subformulas(ip, x, env, next)?;
                 }
             }
         }
@@ -113,7 +176,7 @@ pub(super) fn check_constant_subformulas(ip: &Arc<Interp>, e: &Expr, env: &Env, 
 struct ConstChecker<'a> {
     ip: &'a Arc<Interp>,
     steps: usize,
-    memo: HashMap<(usize, usize), bool>,
+    memo: HashMap<(usize, usize, bool), bool>,
     /// Retains non-empty `Env`s whose `ptr_id()` appears in `memo`, preventing
     /// allocator address reuse across temporary `bind_op_args` frames (`CODE-11`).
     kept_envs: HashMap<usize, Env>,
@@ -124,11 +187,75 @@ impl<'a> ConstChecker<'a> {
         Self { ip, steps: 0, memo: HashMap::new(), kept_envs: HashMap::new() }
     }
 
+    fn is_liveness_const(&mut self, e: &Expr, env: &Env, depth: u32) -> EResult<bool> {
+        if self.ip.is_constant_in(e, env) {
+            return Ok(true);
+        }
+        self.is_const(e, env, depth, true)
+    }
+
+    fn check_state_const_demand(&mut self, e: &Expr, env: &Env, depth: u32) -> EResult<Option<bool>> {
+        if depth >= MAX_EXPANSION_DEPTH || tlx_base::stack::low() {
+            return Err(crate::depth::error(e.span));
+        }
+        if self.is_liveness_const(e, env, depth)? {
+            return Ok(Some(self.ip.eval_bool(e, env, &Ctx::NONE)?));
+        }
+        self.check_non_const_state_demand(e, env, depth)
+    }
+
+    fn check_non_const_state_demand(&mut self, e: &Expr, env: &Env, depth: u32) -> EResult<Option<bool>> {
+        if depth >= MAX_EXPANSION_DEPTH || tlx_base::stack::low() {
+            return Err(crate::depth::error(e.span));
+        }
+        let next = depth + 1;
+        match &*e.kind {
+            ExprKind::And(xs) => self.check_state_junction_demand(xs, env, next, false),
+            ExprKind::Or(xs) => self.check_state_junction_demand(xs, env, next, true),
+            ExprKind::Builtin { op: B::Not, args } if args.len() == 1 && self.ip.builtin_override(B::Not).is_none() => {
+                Ok(self.check_state_const_demand(&args[0], env, next)?.map(|b| !b))
+            }
+            ExprKind::Builtin { op: B::Implies, args } if args.len() == 2 && self.ip.builtin_override(B::Implies).is_none() => {
+                match self.check_state_const_demand(&args[0], env, next)? {
+                    Some(false) => Ok(Some(true)),
+                    Some(true) => self.check_state_const_demand(&args[1], env, next),
+                    None => Ok(None),
+                }
+            }
+            ExprKind::Let { body, .. } => self.check_state_const_demand(body, env, next),
+            ExprKind::If { cond, then, els } => {
+                let guard = match self.check_state_const_demand(cond, env, next)? {
+                    Some(b) => Some(b),
+                    None if !exprs_may_have_effects(self.ip, [cond.clone()], env) => {
+                        self.ip.without_effects(|| self.ip.eval_bool(cond, env, &Ctx::NONE)).ok()
+                    }
+                    None => None,
+                };
+                match guard {
+                    Some(b) => self.check_state_const_demand(if b { then } else { els }, env, next),
+                    None => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn check_state_junction_demand(&mut self, xs: &[Expr], env: &Env, depth: u32, short_circuit_on: bool) -> EResult<Option<bool>> {
+        for x in xs {
+            match self.check_state_const_demand(x, env, depth)? {
+                Some(b) if b == short_circuit_on => return Ok(Some(short_circuit_on)),
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(!short_circuit_on))
+    }
+
     fn eval_const_if_cond_inner(&mut self, cond: &Expr, env: &Env, depth: u32) -> EResult<Option<bool>> {
         if try_is_temporal_expr_in(self.ip, cond, env)? {
             return Ok(None);
         }
-        if try_is_action_free_in(self.ip, cond, env)? && self.is_const(cond, env, depth)? {
+        if try_is_action_free_in(self.ip, cond, env)? && self.is_const(cond, env, depth, true)? {
             return Ok(Some(self.ip.eval_bool(cond, env, &Ctx::NONE)?));
         }
         if exprs_may_have_effects(self.ip, [cond.clone()], env) {
@@ -137,7 +264,7 @@ impl<'a> ConstChecker<'a> {
         Ok(self.ip.without_effects(|| self.ip.eval_bool(cond, env, &Ctx::NONE)).ok())
     }
 
-    fn is_const(&mut self, e: &Expr, env: &Env, depth: u32) -> EResult<bool> {
+    fn is_const(&mut self, e: &Expr, env: &Env, depth: u32, demanded: bool) -> EResult<bool> {
         if depth >= MAX_EXPANSION_DEPTH || tlx_base::stack::low() {
             return Err(crate::depth::error(e.span));
         }
@@ -145,7 +272,7 @@ impl<'a> ConstChecker<'a> {
         if self.steps > MAX_CONST_LEVEL_STEPS {
             return Ok(false);
         }
-        let key = (Arc::as_ptr(&e.kind) as usize, env.ptr_id());
+        let key = (Arc::as_ptr(&e.kind) as usize, env.ptr_id(), demanded);
         if let Some(&cached) = self.memo.get(&key) {
             return Ok(cached);
         }
@@ -158,16 +285,19 @@ impl<'a> ConstChecker<'a> {
                 },
                 None => false,
             },
-            ExprKind::Let { body, .. } => self.is_const(body, env, depth)?,
-            ExprKind::And(es) | ExprKind::Or(es) => self.all_const(es, env, depth)?,
+            ExprKind::Let { body, .. } => self.is_const(body, env, depth, demanded)?,
+            ExprKind::And(es) | ExprKind::Or(es) => self.all_const(es, env, depth, demanded)?,
             ExprKind::Builtin { op: op @ (B::Not | B::Implies), args } if self.ip.builtin_override(*op).is_none() => {
-                self.all_const(args, env, depth)?
+                self.all_const(args, env, depth, demanded)?
             }
             ExprKind::If { cond, then, els } => {
-                if let Some(b) = self.eval_const_if_cond_inner(cond, env, depth)? {
-                    self.is_const(if b { then } else { els }, env, depth)?
+                let guard = if demanded { self.eval_const_if_cond_inner(cond, env, depth)? } else { None };
+                if let Some(b) = guard {
+                    self.is_const(if b { then } else { els }, env, depth, true)?
                 } else {
-                    self.is_const(cond, env, depth)? && self.is_const(then, env, depth)? && self.is_const(els, env, depth)?
+                    self.is_const(cond, env, depth, false)?
+                        && self.is_const(then, env, depth, false)?
+                        && self.is_const(els, env, depth, false)?
                 }
             }
             ExprKind::Quant { bounds, .. } => {
@@ -178,10 +308,10 @@ impl<'a> ConstChecker<'a> {
                 }
             }
             ExprKind::Const(c) => match self.ip.const_def(*c) {
-                Some(d) => self.check_apply(e, OpRef::Def(d), &[], env, depth)?,
+                Some(d) => self.check_apply(e, OpRef::Def(d), &[], env, depth, demanded)?,
                 None => self.level_bound_zero(e, env),
             },
-            ExprKind::Apply { op, args } => self.check_apply(e, *op, args, env, depth)?,
+            ExprKind::Apply { op, args } => self.check_apply(e, *op, args, env, depth, demanded)?,
             _ => self.level_bound_zero(e, env),
         };
         if self.steps <= MAX_CONST_LEVEL_STEPS {
@@ -193,34 +323,34 @@ impl<'a> ConstChecker<'a> {
         Ok(res)
     }
 
-    fn all_const(&mut self, es: &[Expr], env: &Env, depth: u32) -> EResult<bool> {
-        for c in es {
-            if !self.is_const(c, env, depth)? {
+    fn all_const(&mut self, es: &[Expr], env: &Env, depth: u32, demanded: bool) -> EResult<bool> {
+        for (i, c) in es.iter().enumerate() {
+            if !self.is_const(c, env, depth, demanded && i == 0)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    fn check_apply(&mut self, e: &Expr, op: OpRef, args: &[Expr], env: &Env, depth: u32) -> EResult<bool> {
+    fn check_apply(&mut self, e: &Expr, op: OpRef, args: &[Expr], env: &Env, depth: u32, demanded: bool) -> EResult<bool> {
         match resolve_op(self.ip, op, env) {
             ResolvedOp::Builtin(b) if matches!(b, B::Not | B::Implies) && self.ip.builtin_override(b).is_none() => {
-                self.all_const(args, env, depth)
+                self.all_const(args, env, depth, demanded)
             }
             ResolvedOp::Def { id, params, body, base_env } if !self.ip.is_recursive(id) => {
                 let name = &self.ip.prog.defs[id.idx()].name;
                 let env2 = bind_op_args(self.ip, name, params, args, base_env, env)?;
-                if !self.is_const(body, &env2, depth + 1)? {
+                if !LevelBoundChecker::new(self.ip, &mut self.steps, false).check_after_unfold(UnfoldedCallee::Def(id), args, env) {
                     return Ok(false);
                 }
-                Ok(LevelBoundChecker::new(self.ip, &mut self.steps, false).check_after_unfold(UnfoldedCallee::Def(id), args, env))
+                self.is_const(body, &env2, depth + 1, demanded)
             }
             ResolvedOp::Lambda(lam) => {
                 let env2 = bind_op_args(self.ip, "LAMBDA", &lam.params, args, lam.env.clone(), env)?;
-                if !self.is_const(&lam.body, &env2, depth + 1)? {
+                if !LevelBoundChecker::new(self.ip, &mut self.steps, false).check_after_unfold(UnfoldedCallee::Lambda(lam), args, env) {
                     return Ok(false);
                 }
-                Ok(LevelBoundChecker::new(self.ip, &mut self.steps, false).check_after_unfold(UnfoldedCallee::Lambda(lam), args, env))
+                self.is_const(&lam.body, &env2, depth + 1, demanded)
             }
             ResolvedOp::Builtin(_) | ResolvedOp::Def { .. } | ResolvedOp::Fn { .. } | ResolvedOp::Other => {
                 Ok(self.level_bound_zero(e, env))
@@ -397,12 +527,12 @@ impl<'a> LevelBoundChecker<'a> {
         ok
     }
 
-    /// Step 2 of TLC's `Liveness.astToLiveAppl`: after Step 1 proved the
-    /// unfolded body is level `0`, verify `getLevelBound(op(args), env) == 0`.
-    /// Unapplied `OpArg` / `Lambda` arguments return `0`, 0-ary expression
-    /// arguments are walked in `env`, and the already-resolved callee's body
-    /// (including `LET` definitions) is checked without rebinding its formal
-    /// parameters.
+    /// Pure syntactic `getLevelBound(op(args), env) == 0` check for a
+    /// non-recursive operator call before unfolding its body along the
+    /// propositional spine. Unapplied `OpArg` / `Lambda` arguments return `0`,
+    /// 0-ary expression arguments are walked in `env`, and the already-resolved
+    /// callee's body (including `LET` definitions) is checked without rebinding
+    /// its formal parameters.
     fn check_after_unfold(&mut self, callee: UnfoldedCallee<'_>, args: &[Expr], env: &Env) -> bool {
         for a in args {
             if !is_op_arg_expr(a) && !self.expr(a, env, false) {
@@ -908,5 +1038,142 @@ PropGoal == []<>(x = 1)
         assert_eq!(m_true.live.fairness.len(), 1, "OpTrue(L) => WF_x(Next) must retain fairness");
         let m_false = load("SPECIFICATION SpecFairFalse\nPROPERTY PropGoal\n").unwrap();
         assert!(m_false.live.fairness.is_empty(), "OpFalse(L) => WF_x(Next) must drop fairness");
+    }
+
+    #[test]
+    fn state_predicate_demand_defers_guarded_const_operands_and_preserves_unconditional_errors() {
+        let dir = tlx_testkit::TempDir::new("live-state-demand");
+        let body = "\
+EXTENDS Integers, Sequences, TLC
+VARIABLE x
+Init == x \\in {}
+Next == UNCHANGED x
+WrapK(k) == <>(IF x > k THEN Head(<<>>) = 1 ELSE x = 3)
+OpIfDiv0(a) == IF (1 \\div 0 = 0) THEN FALSE ELSE a
+PropIf == <>(IF x > 5 THEN Head(<<>>) = 1 ELSE x = 3)
+PropIfRev == <>(IF 5 < x THEN Head(<<>>) = 1 ELSE x = 3)
+PropAnd == <>((x > 5 /\\ Head(<<>>) = 1) \\/ x = 3)
+PropOr == <>(x <= 5 \\/ Head(<<>>) = 1)
+PropImp == <>(x > 5 => Head(<<>>) = 1)
+PropNotAnd == <>(~(x > 5 /\\ Head(<<>>) = 1) /\\ x = 3)
+PropLet == <>(LET bad == Head(<<>>) = 1 IN IF x > 5 THEN bad ELSE x = 3)
+PropParam == WrapK(5)
+PropFalseShortIf == <>(FALSE /\\ (IF (1 \\div 0 = 0) THEN FALSE ELSE x = 1))
+PropTrueOrShortIf == <>(TRUE \\/ (IF (1 \\div 0 = 0) THEN FALSE ELSE x = 1))
+PropFalseImpShortIf == <>(FALSE => (IF (1 \\div 0 = 0) THEN FALSE ELSE x = 1))
+PropFalseShortHead == <>(FALSE /\\ (Head(<<>>) = 1) /\\ (x = 0))
+PropNegTrueOrShort == <>(~(TRUE \\/ x = 0) /\\ Head(<<>>) = 1)
+PropNestedConstIfFalse == <>(TRUE /\\ (IF FALSE THEN Head(<<>>) = 1 ELSE x = 3))
+PropIfStateCondPrefix == <>(IF (x > 5 /\\ 1 \\div 0 = 0) THEN Head(<<>>) = 1 ELSE x = 3)
+PropEffCond == <>(IF TLCSet(1, 0) THEN Head(<<>>) = 1 ELSE x = 3)
+PropEffShortOrSafe == <>(IF (1 = 1 \\/ TLCSet(1, 0)) THEN x = 3 ELSE Head(<<>>) = 1)
+PropOpStateArg == <>(OpIfDiv0(x = 0))
+
+PropConstIfTrue == <>(IF TRUE THEN Head(<<>>) = 1 ELSE x = 3)
+PropNestedConstIfTrue == <>(TRUE /\\ (IF TRUE THEN Head(<<>>) = 1 ELSE x = 3))
+PropNestedPureShortGuard == <>(TRUE /\\ (IF (1 = 1 \\/ x = 1) THEN Head(<<>>) = 1 ELSE x = 3))
+PropTrueAndHead == <>(TRUE /\\ Head(<<>>) = 1 /\\ x = 3)
+PropFalseOrHead == <>(FALSE \\/ Head(<<>>) = 1 \\/ x = 3)
+PropTrueImpHead == <>(TRUE => (Head(<<>>) = 1 /\\ x = 3))
+PropNegFalseAndHead == <>(~(FALSE /\\ x = 0) /\\ Head(<<>>) = 1)
+PropEffShortOrBad == <>(IF (1 = 1 \\/ TLCSet(1, 0)) THEN Head(<<>>) = 1 ELSE x = 3)
+PropEarlierDiv0AndIf == <>((1 \\div 0 = 0) /\\ (IF x = 0 THEN Head(<<>>) = 1 ELSE x = 3))
+PropEarlierDiv0BeforeBadGuard == <>((1 \\div 0 = 0) /\\ (IF Head(<<>>) = 1 THEN FALSE ELSE x = 3))
+PropEarlierDiv0InIfCond == <>(IF ((1 \\div 0 = 0) /\\ x > 5) THEN Head(<<>>) = 1 ELSE x = 3)
+PropEarlierDiv0AfterTrue == <>(IF (TRUE /\\ (1 \\div 0 = 0) /\\ x > 5) THEN Head(<<>>) = 1 ELSE x = 3)
+PropActIfErr == []<>(LET d == 0 IN (IF x' = 1 THEN (1 \\div 0 = 1) ELSE TRUE))
+PropActNestedImp == []<>(LET d == 0 IN (x' = x /\\ (x # 0 => Head(<<>>) = 1)))
+PropActIfNestedImp == []<>(LET d == 0 IN (IF x' = x THEN (x # 0 => Head(<<>>) = 1) ELSE TRUE))
+PropActNestedIf == []<>(LET d == 0 IN (x' = x /\\ (IF x > 5 THEN Head(<<>>) = 1 ELSE x = 3)))
+PropActIfConstArmErr == []<>(LET d == 0 IN (x' = x /\\ (IF TRUE THEN Head(<<>>) = 1 ELSE x = 0)))
+PropActIfConstArmSkip == []<>(LET d == 0 IN (x' = x /\\ (IF FALSE THEN Head(<<>>) = 1 ELSE x = 0)))
+PropStandaloneImp == []<>(x # 0 => Head(<<>>) = 1)
+PropLetDiv0Demanded == <>(LET bad == (1 \\div 0 = 0) IN (bad /\\ x = 3))
+";
+        let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+        let load = |prop: &str| {
+            let cfg = tlx_front::cfg::parse_cfg(&format!("INIT Init\nNEXT Next\nPROPERTY {prop}\n")).unwrap();
+            let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+            let ip = Interp::new(prog, cfg).unwrap();
+            crate::model::InterpModel::new(ip)
+        };
+
+        // 1. Guarded / short-circuited state predicates build as retained StateAtoms without startup error.
+        for prop in [
+            "PropIf",
+            "PropIfRev",
+            "PropAnd",
+            "PropOr",
+            "PropImp",
+            "PropNotAnd",
+            "PropLet",
+            "PropParam",
+            "PropFalseShortIf",
+            "PropTrueOrShortIf",
+            "PropFalseImpShortIf",
+            "PropFalseShortHead",
+            "PropNegTrueOrShort",
+            "PropNestedConstIfFalse",
+            "PropIfStateCondPrefix",
+            "PropEffCond",
+            "PropEffShortOrSafe",
+            "PropOpStateArg",
+            "PropStandaloneImp",
+        ] {
+            let m = load(prop).unwrap_or_else(|e| panic!("{prop} must build without startup error: {e}"));
+            assert_eq!(m.live.state_atoms.len(), 1, "{prop}: expected 1 retained StateAtom");
+        }
+
+        // Retained atoms preserve lexical bindings and still raise the original error when demanded.
+        for prop in ["PropIf", "PropIfRev", "PropAnd", "PropLet", "PropParam"] {
+            let m = load(prop).unwrap();
+            assert!(!m.live.eval_state_atom(&m.ip, 0, &[tlx_value::Value::Int(0)], 1).unwrap(), "{prop} at x=0");
+            assert!(m.live.eval_state_atom(&m.ip, 0, &[tlx_value::Value::Int(3)], 1).unwrap(), "{prop} at x=3");
+            let err = m.live.eval_state_atom(&m.ip, 0, &[tlx_value::Value::Int(6)], 1).unwrap_err();
+            assert!(err.to_string().contains("Head"), "{prop} at x=6: expected Head error, got {err}");
+        }
+        let m_false_short = load("PropFalseShortHead").unwrap();
+        assert!(!m_false_short.live.eval_state_atom(&m_false_short.ip, 0, &[tlx_value::Value::Int(0)], 1).unwrap());
+        let m_op_state = load("PropOpStateArg").unwrap();
+        let err_op = m_op_state.live.eval_state_atom(&m_op_state.ip, 0, &[tlx_value::Value::Int(0)], 1).unwrap_err();
+        assert!(err_op.to_string().contains("\\div"), "PropOpStateArg at x=0: expected \\div error, got {err_op}");
+        // Constant-guard arm selection inside an action atom still skips the untaken arm.
+        let m_act_skip = load("PropActIfConstArmSkip").expect("PropActIfConstArmSkip must build");
+        assert!(m_act_skip.live.state_atoms.is_empty());
+        assert_eq!(m_act_skip.live.action_atoms.len(), 1);
+
+        // 2. Unconditional startup errors, selected constant arms, earlier errors, and action atoms fail at startup.
+        let startup_errors: &[(&str, &str, Option<&str>)] = &[
+            ("PropConstIfTrue", "Head", None),
+            ("PropNestedConstIfTrue", "Head", None),
+            ("PropNestedPureShortGuard", "Head", None),
+            ("PropTrueAndHead", "Head", None),
+            ("PropFalseOrHead", "Head", None),
+            ("PropTrueImpHead", "Head", None),
+            ("PropNegFalseAndHead", "Head", None),
+            ("PropEffShortOrBad", "Head", None),
+            ("PropEarlierDiv0AndIf", "\\div", Some("Head")),
+            ("PropEarlierDiv0BeforeBadGuard", "\\div", Some("Head")),
+            ("PropEarlierDiv0InIfCond", "\\div", Some("Head")),
+            ("PropEarlierDiv0AfterTrue", "\\div", Some("Head")),
+            ("PropActIfErr", "\\div", None),
+            ("PropActNestedImp", "Head", None),
+            ("PropActIfNestedImp", "Head", None),
+            ("PropActNestedIf", "Head", None),
+            ("PropActIfConstArmErr", "Head", None),
+            ("PropLetDiv0Demanded", "\\div", None),
+        ];
+        for &(prop, want, forbid) in startup_errors {
+            let err = match load(prop) {
+                Ok(_) => panic!("{prop} must fail at startup"),
+                Err(e) => e,
+            };
+            assert_eq!(err.config, Some(ConfigErrorKind::Eval), "{prop}: {err}");
+            let msg = err.to_string();
+            assert!(msg.contains(want), "{prop}: expected {want:?}, got {msg:?}");
+            if let Some(bad) = forbid {
+                assert!(!msg.contains(bad), "{prop}: unexpected {bad:?} in {msg:?}");
+            }
+        }
     }
 }

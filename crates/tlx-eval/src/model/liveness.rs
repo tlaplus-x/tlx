@@ -1396,11 +1396,7 @@ impl<'b> Builder<'b> {
                     self.charge_nodes(extra, e.span)?;
                     return Ok(Ltl::Or(vec![Ltl::And(vec![c.clone(), t]), Ltl::And(vec![neg(c), f])]));
                 }
-                // Guard already failed constant probing: check children once without re-probing `cond`.
-                for x in [cond, then, els] {
-                    const_level::check_constant_subformulas(self.ip, x, env, 0)?;
-                }
-                if try_is_action_free_in(self.ip, e, env)? {
+                if const_level::check_unfolded_if_subformulas(self.ip, e, cond, then, els, env)? {
                     return Ok(self.state_atom(e.clone(), env));
                 }
                 return Ok(self.action_atom(e.clone(), env));
@@ -1426,10 +1422,9 @@ impl<'b> Builder<'b> {
         // `ActionAtom` (`level == 2`) after checking constant propositional subformulas.
         if !try_is_temporal_expr_in(self.ip, e, env)? {
             if try_is_action_free_in(self.ip, e, env)? {
-                if const_level::liveness_is_constant_in(self.ip, e, env)? {
-                    return Ok(if self.ip.eval_bool(e, env, &Ctx::NONE)? { Ltl::True } else { Ltl::False });
+                if let Some(b) = const_level::eval_const_state_or_check_demand(self.ip, e, env)? {
+                    return Ok(if b { Ltl::True } else { Ltl::False });
                 }
-                const_level::check_constant_subformulas(self.ip, e, env, 0)?;
                 return Ok(self.state_atom(e.clone(), env));
             }
             const_level::check_constant_subformulas(self.ip, e, env, 0)?;
