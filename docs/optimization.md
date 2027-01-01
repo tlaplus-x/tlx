@@ -56,7 +56,7 @@ negative mutation checks are explicit.
 | Sequence length | `LengthCertificate.lean`: multiple sequences, tuple/copy/append/conditional transfers, and current-length feedback | Enabled as `sequence-length-projection` (`-optimize`) |
 | Phase-dependent fields | `FieldCertificate.lean`: finite control phases over records, fixed-domain maps of records, scalar phase variables with scalar companions, or fixed-domain phase maps with parallel companion maps; whole-record/`EXCEPT`/singleton-`FnConstruct` transfers; phase-indexed observations (`observed : P → F → Bool`), per-slot monomorphic sentinels, kernel-checked (`decide`) liveness tables, and constrained action checks over both endpoints | Class-A merge-witnessed subset enabled in default mode (disabled by `-noproject`); full rule under `-optimize` |
 | Threshold counters | `ThresholdCounterCertificate.lean`: one or more monotone/resettable scalar natural counters or fixed-domain per-actor counter maps `[Actor -> Nat]` saturated in `VIEW` at `min(n_i, cap_i)` alongside arbitrary retained TLA+ state, with constrained state checks and counter-independent action checks | Statically `i32`-bounded subset enabled in default mode (disabled by `-noproject`); mathematical-integer saturation under `-optimize` |
-| Message-count projection | `MessageCountCertificate.lean` (over `FiniteBagPrelude.lean`, `PipelineCertificate.lean`, `TemporalLogic.lean`, and `TemporalProjection.lean`): standalone Konnov–Widder sender-anonymous bucket-count projection for a subset-monotone scalar (`SUBSET Elem`) or indexed (`[Idx -> SUBSET Elem]`) buffer `R ⊆ B` over flat records or direct-arity flat tuples (`MAX_ELEM_FIELDS = 16`, `MAX_TAG_FIELDS = 4`, `MAX_TAG_DOMAIN_SIZE = 64`, `|D_U| >= 2`), covering safety, constrained safety (`CONSTRAINT`, `ACTION_CONSTRAINT`, `[][A]_sub`), deadlocks, and `WF`/`SF` fair temporal liveness with 2-round periodic concrete lasso lifting (`reduced_lasso_lifts`) | Class-A merge-witnessed `message-count-projection` enabled in default mode (disabled by `-noproject`) and under `-optimize` for standalone (non-symmetry) checking; when automatic symmetry is also eligible, `autosym` races standalone `message-count-projection` against certified symmetry on its bounded probe (no symmetry composition yet) |
+| Message-count projection | `MessageCountCertificate.lean` (standalone `GeneratedMessageCount`, over `FiniteBagPrelude.lean`, `PipelineCertificate.lean`, `TemporalLogic.lean`, and `TemporalProjection.lean`) and `MessageCountSymCertificate.lean` (composed `GeneratedMessageCountSymmetry` / `GeneratedMessageCountTemporalSymmetry`, over `EquivSymCertificate.lean`, `OrbitQuotient.lean`, `TemporalSymCertificate.lean`, and `TemporalSymBridge.lean`): Konnov–Widder sender-anonymous bucket-count projection for a subset-monotone scalar (`SUBSET Elem`) or indexed (`[Idx -> SUBSET Elem]`) buffer `R ⊆ B` over flat records or direct-arity flat tuples (`MAX_ELEM_FIELDS = 16`, `MAX_TAG_FIELDS = 4`, `MAX_TAG_DOMAIN_SIZE = 64`, `|D_U| >= 2`), covering safety, constrained safety (`CONSTRAINT`, `ACTION_CONSTRAINT`, `[][A]_sub`), deadlocks, and `WF`/`SF` fair temporal liveness with concrete lasso lifting (`reduced_lasso_lifts` standalone; two-stage `quotient_lasso_lifts` composed with full-product `Model`/`Str`/sort-separated `Int` scalarset symmetry + `sorts_valid`) | Class-A merge-witnessed `message-count-projection` enabled in default mode (disabled by `-noproject`) and under `-optimize`, composing directly with automatic or declared `.cfg` symmetry (safety, constrained safety, and fair temporal liveness) when `MessageCountSymCertificate` certifies the installed `VIEW`; otherwise `autosym` races standalone `message-count-projection` against certified symmetry (declared `.cfg` `SYMMETRY` fails closed to verbatim declared search if uncertified) |
 | Well-founded tau-confluence prioritization | `ConfluenceCertificate.lean`: deterministic top-level `Next` disjuncts (`tau`) over unconstrained (`System State`) and constrained (`ConstrainedSystem State`) safety models with multi-dimensional flattened `SlotTree` Phase/Data/Nat/Set slots (1D/2D/3D maps and fixed-schema records) that preserve checked invariants (including anti-monotone set invariants under `SetUnion`), state `CONSTRAINT`s, and stutter-accepting `ACTION_CONSTRAINT` / `[][A]_sub` action properties (preserving boundary-check semantics on un-admitted successors), commute with every sibling disjunct (via generalized `guardPhaseAllow` / `guardNatLo` / `guardNatHi` mutual exclusion, disjoint slot footprints, or one-sided right-mover `SetUnion` writes against upward-monotone `MonoGuard` set reads and hoisted non-tau existential witnesses), and strictly decrease a well-founded finite phase-rank or direct/bounded natural-counter measure; evaluated first with remaining disjuncts skipped once a `tau` fires | Enabled in default mode for unconstrained and constrained safety (disabled by `-noproject`) and under `-optimize` |
 | Composed tau-confluence × symmetry | `ConfluenceSymCertificate.lean` (`GeneratedConfluenceSymmetry`): lifts well-founded tau-confluence prioritization onto equivariant full-product, declared `.cfg` `SYMMETRY`, and constant-stabilizing subgroup orbit quotients (`EquivRule.OrbitQuotient`) over both `System` and `ConstrainedSystem`, supporting recursive 2D/3D `VarLayout` maps/records, `SetUnion` + `SymMonoGuard`, anti-monotone set invariants, and sort-separated `SymGroupKind::Int` scalarsets (`sorts_valid`), proving orbit-level confluence preservation, invariant/constraint/observation preservation, boundary-check counterexample lifting, and composed `ConfluenceSymmetry` certificates over one shared `SlotModel` | Enabled in default mode (disabled by `-noproject`) and under `-optimize` for unconstrained and constrained safety models with an eligible automatic or declared `.cfg` symmetry group (full product, declared `Permutations(...)`, or constant-stabilizing subgroup over `Model`, `Str`, or sort-separated `Int` scalarsets); direct composition applies only when the joint `GeneratedConfluenceSymmetry` certificate succeeds (declared `.cfg` `SYMMETRY` fails closed to verbatim declared search if uncertified; otherwise `autosym` races tau-confluence against standalone certified symmetry on its bounded probe, where symmetry wins ties and inconclusive probes) |
 | Zero-regress sweep-line progress measure | `SweepLineCertificate.lean`: inductive non-negativity (`valid`), per-action algebraic monotonicity (`NatOp` `+ d` / `+ nonneg` / guarded `>=`, `SetOp` `\cup`, `DomOp` function/bag domain growth via `@@` / `DOMAIN v \cup S` / `(+)` / `BagUnion`), clamped additive progress `min(2^32 - 1, sum m_j(s))`, stratum-closed unreachability (`stratum_closed_unreachable`, `admitted_stratum_closed_unreachable`), and generator permutation invariance (`progress_orbit_invariant`) over scalars, record fields, fixed-key/1D/2D maps, map-of-record fields, sets, and finite functions/bags | Enabled as an orthogonal `-optimize` stage (disabled by `-noproject` or `-tlc`) once a bounded BFS witness confirms `>= 2` reachable strata; composes with certified symmetry and state projections whose `VIEW` factors every selected progress component |
@@ -66,7 +66,7 @@ negative mutation checks are explicit.
 | Automatic constant-hypergraph symmetry | `SubgroupSymCertificate.lean`: constant-stabilizing subgroups (order `<= 720`, universe `<= 24` moved model values, opaque strings, or position-typed `Int` atoms) of the colored constant hypergraph `Aut(C)`, covering coupled multi-sort mappings and cyclic/dihedral ring automorphisms, with `generatorsValid` checked in Lean | Enabled in default mode when `autosym` deduces candidate subgroups and no certified projection or non-retaining tuple `VIEW` is installed (omitting reconstructible tuple `VIEW`s with fresh-slot allocators fall back to `FreshAllocSymCertificate.lean`) |
 | Fresh-slot allocator orbit symmetry | `FreshAllocSymCertificate.lean`: orbit-simulation symmetry for injective-memo fresh-slot `CHOOSE` allocators (`S_n` on the allocator pool, optionally coupled with auxiliary `Aut(C)` subgroup generators) and inductively reconstructible omitting tuple `VIEW`s (omitting the memo table and/or transient last-key variable), with arbitrary universally quantified `CHOOSE` tie-breaking (`valRank`) and `.cfg` value/operator/module-scoped overrides (`certificate_with_overrides`) | Enabled in default mode for safety runs when the certified group canonicalizes efficiently (factorized, semi-factorized `H x prod Sym(K_g)` with `|H| <= 16`, or small explicit `|G| <= 16`); larger unfactorized explicit groups stay gated on `-optimize` and record the refusal under `-stats` |
 | Automatic temporal symmetry | `TemporalSymCertificate.lean` (total) and `PartialTemporalSymCertificate.lean` (error-equivariant `PartialEval.lean` + `PartialEquivSymCertificate.lean` over `TemporalLogic.lean` and `OrbitQuotient.lean`): Emerson–Sistla equivariant temporal symmetry for disjoint full products (`GeneratedTemporalSymmetry` / `GeneratedPartialTemporalSymmetry`, order `<= 5040`) and constant-stabilizing subgroups (`GeneratedTemporalSubgroupSymmetry` / `GeneratedPartialTemporalSubgroupSymmetry`, order `<= 720`), proving state/action atom equivariance, `WF`/`SF` enabledness invariance, safety/temporal runtime error equivariance (`error_preserved`, `temporal_error_reachable_preserved`), stuttering-closed fair trace projection/lifting, LTL verdict equivalence, and finite-orbit concrete lasso lifting (`quotient_lasso_lifts`) | Enabled in default mode over plain states or full-retention tuple `VIEW`s; `tlx-runtime` records the quotient behavior graph and unrolls counterexample lassos to concrete closure |
-| Projection composed with symmetry | `ErasedEquivCertificate.lean`, `FieldSymCertificate.lean`, and `ThresholdSymCertificate.lean` (with `OrbitQuotient.lean`): unobserved-variable erasure, phase-dependent field masking, or in-place threshold-counter saturation composed with certified equivariant symmetry (including disjoint products of full model-value, opaque string, or sort-separated position-typed `Int` scalarset groups with `sorts_valid` and `ScalarsetLayout`-guided projection canonicalization) over one shared concrete source model via `Rules.lean`'s `compose` / `composeConstrained` | Enabled when default mode or `-optimize` selects erasure, phase-dependent fields, or threshold counters and the corresponding symmetry certificate matches the exact installed `VIEW` |
+| Projection composed with symmetry | `ErasedEquivCertificate.lean`, `FieldSymCertificate.lean`, `ThresholdSymCertificate.lean`, and `MessageCountSymCertificate.lean` (with `OrbitQuotient.lean`, plus `TemporalSymCertificate.lean` / `TemporalSymBridge.lean` for temporal message-count composition): unobserved-variable erasure, phase-dependent field masking, in-place threshold-counter saturation, or sender-anonymous message-count projection composed with certified equivariant symmetry (including disjoint products of full model-value, opaque string, or sort-separated position-typed `Int` scalarset groups with `sorts_valid` and `ScalarsetLayout`-guided projection canonicalization) over one shared concrete source model via `Rules.lean`'s `compose` / `composeConstrained` | Enabled when default mode or `-optimize` selects erasure, phase-dependent fields, threshold counters, or message-count projection (including temporal liveness for message-count projection) and the corresponding symmetry certificate matches the exact installed `VIEW` |
 | Declared tuple `VIEW` | `EquivSymCertificate.lean` or `ChooseSymCertificate.lean` for a full-retention tuple (a bijection on states); `ErasedEquivCertificate.lean` for a tuple that omits certified-erasable variables; `FreshAllocSymCertificate.lean` for a tuple that omits an inductively reconstructible allocator table and/or transient last-key variable | Enabled in default mode (with the fast-canonicalization guard for `FreshAllocSymCertificate.lean`, unconditional under `-optimize`); computed, duplicated, guard-live, or otherwise uncertifiable views keep the declared `VIEW` search and report the refusal under `-stats` |
 | Counter export and cleanup pipeline | `PipelineCertificate.lean`: closed natural-number transition IR, inductive singleton/interval domains, and multi-pass composition | Enabled in `tlx optimize` |
 
@@ -96,7 +96,7 @@ predicates and `[][A]_sub` action `PROPERTY` conjuncts are additionally covered 
 `DerivedStateCertificate`, `ErasureCertificate`, `EquivSymCertificate`, `ChooseSymCertificate`, `FreshAllocSymCertificate`,
 `ErasedEquivCertificate`, `FieldCertificate`, `FieldSymCertificate`,
 `OrderedCertificate`, `NestedCertificate`, `LiveCertificate`, `ThresholdCounterCertificate`,
-`ThresholdSymCertificate`, and `MessageCountCertificate` (as well as sequential `GeneratedSequentialProjection` / `GeneratedSequentialSymmetry` compositions)
+`ThresholdSymCertificate`, `MessageCountCertificate`, and `MessageCountSymCertificate` (as well as sequential `GeneratedSequentialProjection` / `GeneratedSequentialSymmetry` compositions)
 when every action check factors through the retained representative. `Field` and `FieldSym`
 certify checks whose unprimed and primed field reads are recorded, and record each such field
 as globally observed so its value survives at both endpoints. `Ordered`, `Nested`, `Live`,
@@ -105,8 +105,9 @@ retained core state, refusing any read of a projected allocation magnitude, rank
 live-version table, or projected counter. `Length`, `History`, `Age`, and
 `AgeHistory` still fail closed when action constraints or action properties are present.
 Temporal/liveness properties are certified for memoryless unobserved-variable erasure
-(`ErasedTemporalCertificate.lean`) and standalone Konnov–Widder message counting
-(`MessageCountCertificate.lean`), and remain outside the other state-projection families; `ALIAS`,
+(`ErasedTemporalCertificate.lean`) and Konnov–Widder message counting
+(`MessageCountCertificate.lean` standalone, and `MessageCountSymCertificate.lean` composed with
+equivariant temporal symmetry), and remain outside the other state-projection families; `ALIAS`,
 `POSTCONDITION`, `_POSSIBLE`, `Def = value` overrides (which only the equivariant symmetry emitter
 lowers), and module-scoped/cyclic/impure/arity-changing `<-` overrides remain outside the certified
 projection subset.
@@ -119,7 +120,8 @@ plain symmetry certificate, and a tuple that omits variables composes certified 
 exact retained tuple. Computed or duplicated views, views that omit guard-live variables, and
 non-bijective views under an active declared `SYMMETRY` keep the declared search and report the
 refusal under `-stats`. An active declared `.cfg` `SYMMETRY` (without a non-identity `VIEW`) runs
-the sequential `DerivedState -> Erasure -> PhaseField` projection pipeline and composes it with
+the sequential `DerivedState -> Erasure -> PhaseField` projection pipeline, `message-count-projection`
+(for both safety and fair temporal liveness), or `tau-confluence-prioritization`, and composes it with
 `OrbitQuotient` when a connected symmetry certificate covers the projected `VIEW` (falling back
 to `Erasure`-only or unprojected declared symmetry if certification fails); an empty declared
 `SYMMETRY` (evaluating to zero permutations) does not block projections or automatic symmetry.
@@ -128,7 +130,7 @@ When `-optimize` runs, `InterpModel::project_state` runs the sequential `Derived
 pass once — installing `unobserved-state-projection` or `sequential-state-projection` when erasure
 or composed derived+field stages fire — followed by relative ages
 (including combined age/history), standalone finite history, ordered allocation, threshold counters,
-standalone phase-dependent fields, standalone message-count projection (`message-count-projection`),
+standalone phase-dependent fields, message-count projection (`message-count-projection`),
 sequence lengths, well-founded tau-confluence
 action prioritization (`apply_confluence`), and finally standalone `derived-state-projection`
 (a zero-merge reachable bijection) when no state-merging reduction applies, installing the first
@@ -1316,7 +1318,7 @@ across `1w`–`16w` and across both `-interp` and `-compile` (`TLX_PARANOID=1`).
 ## Sender-anonymous message-count projection
 
 `message-count-projection` (`crates/tlx-sema/src/optimize/phase/msg_count/`,
-[proofs/msg_count/README.md](../proofs/msg_count/README.md)) implements standalone Konnov–Widder
+[proofs/msg_count/README.md](../proofs/msg_count/README.md)) implements Konnov–Widder
 message-counting abstraction for fault-tolerant distributed protocols whose per-process received
 message buffer `R \in [Idx -> SUBSET Elem]` (or scalar `R \in SUBSET Elem`) is bounded inductively
 by a broadcast pool `B` (`R ⊆ B`), where each message carries observed tag fields `T` alongside
@@ -1366,22 +1368,34 @@ execution and counterexample replay.
     (such as `WF_<<Cardinality(R[1])>>(Next)`) rewrite to count expressions (`MapThenFoldSet` sums),
     while bare buffer leaves (`R` or constant `R[c]`) additionally require kernel-checked
     `stepBufPreservesBufEq` on every `Next` branch (refusing nondeterministic `subsetPool` resets).
-- **Certificate, merge-witness gating & standalone scope:**
-  - Instantiates `MessageCountCertificate.lean` (`GeneratedMessageCount`, over `FiniteBagPrelude.lean`,
-    `PipelineCertificate.lean`, `TemporalLogic.lean`, and `TemporalProjection.lean`), proving
-    `certificate`, `optimization_correct`, `specification_correct`, `counterexample_lifts`,
-    `deadlock_preserved`, constrained counterparts when constrained, and `trace_projects`,
-    `reduced_trace_lifts`, `temporal_optimization_correct`, and 2-round `reduced_lasso_lifts` when
-    temporal.
+- **Certificate, symmetry composition & merge-witness gating:**
+  - Standalone runs instantiate `MessageCountCertificate.lean` (`GeneratedMessageCount`, over
+    `FiniteBagPrelude.lean`, `PipelineCertificate.lean`, `TemporalLogic.lean`, and
+    `TemporalProjection.lean`), proving `certificate`, `optimization_correct`,
+    `specification_correct`, `counterexample_lifts`, `deadlock_preserved`, constrained counterparts
+    when constrained, and `trace_projects`, `reduced_trace_lifts`,
+    `temporal_optimization_correct`, and 2-round `reduced_lasso_lifts` when temporal.
+  - Composed symmetry runs (automatic symmetry or declared `.cfg` `SYMMETRY`, covering disjoint
+    products of full `Model`, opaque `Str`, and sort-separated `Int` scalarset groups) instantiate
+    `MessageCountSymCertificate.lean` (`GeneratedMessageCountSymmetry` for safety and constrained
+    safety; `GeneratedMessageCountTemporalSymmetry` for `WF`/`SF` fair temporal liveness) over one
+    shared concrete source model (`MessageCountRule.Model` composed with `OrbitQuotient` via
+    `Rules.lean`'s `compose` / `composeConstrained` and `TemporalSymBridge`), proving
+    `msg_count_certificate`, `symmetry_certificate`, `orbit_key_equivalent`, `sorts_valid` (when any
+    `Int` scalarset group is active, certifying `ScalarsetLayout`-guided `VIEW` canonicalization
+    that permutes `IntKey` indices/tags while keeping leaf `Nat` bucket counts `Plain`), constrained
+    counterparts when constrained, and `trace_projects`, `quotient_trace_lifts`,
+    `temporal_optimization_correct`, `orbit_finite`, and constructive two-stage
+    `quotient_lasso_lifts` when temporal.
   - Enabled in default mode (`ProjectionMode::DefaultSafe`, disabled by `-noproject` or `-tlc`)
     subject to the bounded merge-witness probe (`projection_merges`), and under `-optimize`
     (requiring a merge witness when action checks are active). Preserves checked 32-bit machine
-    arithmetic.
-  - **Standalone scope:** applies only when no active declared `.cfg` `SYMMETRY` is installed;
-    composition of `MessageCountCertificate` with equivariant / temporal symmetry is not yet
-    implemented (when automatic symmetry is also eligible, `autosym` races standalone
-    `message-count-projection` against certified symmetry on its bounded probe). HIR lowering,
-    totality checks, and runtime `VIEW` evaluation remain in the TCB.
+    arithmetic. When symmetry composition does not certify the installed `VIEW` (for instance, an
+    asymmetric computed fairness subscript `WF_<<Cardinality(rcvd[p1])>>(Next)` mentioning a moved
+    key), declared `.cfg` `SYMMETRY` fails closed to verbatim declared search while automatic
+    symmetry falls back to racing standalone `message-count-projection` against certified symmetry
+    on its bounded probe. HIR lowering, totality checks, group closure, and runtime `VIEW` / orbit
+    evaluation remain in the TCB.
 
 ## Lean output for checking
 

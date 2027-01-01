@@ -332,7 +332,12 @@ fn enabled_allows_partial(inner: &Expr, next_norm: &Expr, is_fair_only: bool, pa
     false
 }
 
-fn check_temporal_totality(totality: &TotalityChecker<'_>, next_norm: &Expr, temporal: &OwnedTemporalSpec, partial: bool) -> bool {
+pub(in crate::optimize::phase) fn check_temporal_totality(
+    totality: &TotalityChecker<'_>,
+    next_norm: &Expr,
+    temporal: &OwnedTemporalSpec,
+    partial: bool,
+) -> bool {
     let obs_env = if partial { CheckEnv::partial_default() } else { CheckEnv::default() };
     for sa in &temporal.state_atoms {
         let ok = match unwrap_enabled(sa) {

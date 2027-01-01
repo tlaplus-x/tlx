@@ -23,17 +23,16 @@ fn def_call(program: &mut Program, name: &str) -> Expr {
     Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, program.defs[id.idx()].span)
 }
 
-fn verify_lean_cert(tag: &str, program: &Program, cfg: &Config, proj: &FieldProjection, expected_axioms: &[&str]) {
-    let full = projection_lean(
-        program,
-        cfg,
-        Some("message-count-projection"),
-        &proj.fields,
-        Some(&proj.view),
-        Some((proj.certificate.kind, &proj.certificate.lean)),
-        None,
-        false,
-    );
+fn verify_lean_cert_ns(
+    tag: &str,
+    program: &Program,
+    cfg: &Config,
+    proj: &FieldProjection,
+    cert: (ProofCertKind, &str),
+    namespace: &str,
+    expected_axioms: &[&str],
+) {
+    let full = projection_lean(program, cfg, Some("message-count-projection"), &proj.fields, Some(&proj.view), Some(cert), None, false);
     let dir = tlx_testkit::TempDir::new(tag);
     let file = dir.write("Cert.lean", &full);
     let out = std::process::Command::new("lean").args(["-t0", "-DwarningAsError=true"]).arg(&file).output();
@@ -45,7 +44,7 @@ fn verify_lean_cert(tag: &str, program: &Program, cfg: &Config, proj: &FieldProj
     assert!(output.status.success(), "lean failed for {tag}:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
     const ALLOWED: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
     for thm in expected_axioms {
-        let fq = format!("TlxOptimization.GeneratedMessageCount.{thm}");
+        let fq = format!("TlxOptimization.{namespace}.{thm}");
         let needle = format!("'{fq}'");
         let pos = stdout.find(&needle).unwrap_or_else(|| panic!("missing `#print axioms` for {fq}:\n{stdout}"));
         let rest = &stdout[pos..];
@@ -60,6 +59,10 @@ fn verify_lean_cert(tag: &str, program: &Program, cfg: &Config, proj: &FieldProj
             assert!(rest.starts_with(&format!("'{fq}' does not depend on any axioms")), "unexpected axioms line for {fq}:\n{rest}");
         }
     }
+}
+
+fn verify_lean_cert(tag: &str, program: &Program, cfg: &Config, proj: &FieldProjection, expected_axioms: &[&str]) {
+    verify_lean_cert_ns(tag, program, cfg, proj, (proj.certificate.kind, &proj.certificate.lean), "GeneratedMessageCount", expected_axioms);
 }
 
 #[test]
@@ -876,5 +879,330 @@ Done == done
         let proj = message_count_temporal_projection_with_spec(&p2, &c2, &i2, &n2, CheckSpec::default(), ts_pos)
             .unwrap_or_else(|| panic!("{pos_name} total tag-only/plain stuttering action must certify"));
         assert_eq!(proj.fields, vec!["R.sndr".to_string()]);
+    }
+}
+
+#[test]
+fn composed_message_count_symmetry_safety_temporal_int_scalarsets_and_refusals() {
+    use crate::optimize::phase::spec::SymGroup;
+
+    // 1. Composed safety + constrained + temporal with Model keys (`Proc` × `Values`),
+    //    checking Lean verification, `WF_vars`, equivariant computed fairness subscript,
+    //    and refusal on asymmetric computed fairness subscript `Cardinality(rcvd[p1])` when `p1` moves.
+    let tla = r#"---- MODULE CompConsensus ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS Proc, Values, p1
+VARIABLES pc, val, bcast, rcvd
+vars == <<pc, val, bcast, rcvd>>
+Msg == [type : {"propose"}, v : Values, sndr : Proc]
+Init ==
+  /\ val \in [Proc -> Values]
+  /\ pc = [p \in Proc |-> "propose"]
+  /\ bcast = {}
+  /\ rcvd = [p \in Proc |-> {}]
+Propose(p) ==
+  /\ pc[p] = "propose"
+  /\ bcast' = bcast \cup {[type |-> "propose", v |-> val[p], sndr |-> p]}
+  /\ pc' = [pc EXCEPT ![p] = "wait"]
+  /\ UNCHANGED <<val, rcvd>>
+Recv(p) ==
+  /\ \E m \in bcast \ rcvd[p] : rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]
+  /\ UNCHANGED <<pc, val, bcast>>
+Decide(p) ==
+  /\ pc[p] = "wait"
+  /\ \E v \in Values : Cardinality({m \in rcvd[p] : m.type = "propose" /\ m.v = v}) >= 2
+  /\ pc' = [pc EXCEPT ![p] = "done"]
+  /\ UNCHANGED <<val, bcast, rcvd>>
+Next == \E p \in Proc : Propose(p) \/ Recv(p) \/ Decide(p)
+TypeOK ==
+  /\ val \in [Proc -> Values]
+  /\ pc \in [Proc -> {"propose", "wait", "done"}]
+  /\ bcast \subseteq Msg
+  /\ rcvd \in [Proc -> SUBSET Msg]
+  /\ \A p \in Proc : rcvd[p] \subseteq bcast
+StateLim == \A p \in Proc : Cardinality(rcvd[p]) <= 3
+Done == \A p \in Proc : pc[p] = "done"
+EquivCardSub == <<[p \in Proc |-> Cardinality(rcvd[p])]>>
+AsymCardSub == <<Cardinality(rcvd[p1])>>
+====
+"#;
+    let cfg_src = "CONSTANTS Proc = {p1, p2, p3}\n  Values = {v1, v2}\n  p1 = p1\nINIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    let (mut p, cfg) = load_spec("msg-count-sym-cons", tla, cfg_src);
+    let (init, next, inv, constr, vars, done, equiv_sub, asym_sub) = (
+        def_call(&mut p, "Init"),
+        def_call(&mut p, "Next"),
+        def_call(&mut p, "TypeOK"),
+        def_call(&mut p, "StateLim"),
+        def_call(&mut p, "vars"),
+        def_call(&mut p, "Done"),
+        def_call(&mut p, "EquivCardSub"),
+        def_call(&mut p, "AsymCardSub"),
+    );
+    let groups = vec![SymGroup::model(vec!["p1".into(), "p2".into(), "p3".into()]), SymGroup::model(vec!["v1".into(), "v2".into()])];
+    let proj = message_count_projection_with_spec(&p, &cfg, &init, &next, CheckSpec::invariants_only(std::slice::from_ref(&inv)))
+        .expect("standalone safety projection");
+
+    // 1a. Composed constrained safety verifies in Lean.
+    let cspec = CheckSpec {
+        invariants: std::slice::from_ref(&inv),
+        init_props: &[],
+        constraints: std::slice::from_ref(&constr),
+        action_constraints: &[],
+        action_props: &[],
+    };
+    let ccert = sym::symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+        &p, &cfg, &init, &next, cspec, &groups, &proj.view, None,
+    )
+    .expect("composed constrained safety certificate");
+    assert_eq!(ccert.kind, ProofCertKind::MessageCountSymmetry);
+    verify_lean_cert_ns(
+        "msg-count-sym-constr-lean",
+        &p,
+        &cfg,
+        &proj,
+        (ccert.kind, &ccert.certificate),
+        "GeneratedMessageCountSymmetry",
+        &[
+            "msg_count_certificate",
+            "symmetry_certificate",
+            "orbit_key_equivalent",
+            "certificate",
+            "optimization_correct",
+            "specification_correct",
+            "counterexample_lifts",
+            "deadlock_preserved",
+            "msg_count_constrained_certificate",
+            "symmetry_constrained_certificate",
+            "constrained_certificate",
+            "constrained_optimization_correct",
+            "constrained_init_counterexample_lifts",
+            "constrained_step_counterexample_lifts",
+            "admitted_deadlock_preserved",
+        ],
+    );
+
+    // 1b. Composed temporal with `WF_vars(Next)` + equivariant computed subscript `WF_<<[p \in Proc |-> Cardinality(rcvd[p])]>>(Next)`.
+    let wf_vars = Expr::new(ExprKind::AngleAction { action: next.clone(), sub: vars }, init.span);
+    let wf_equiv = Expr::new(ExprKind::AngleAction { action: next.clone(), sub: equiv_sub }, init.span);
+    let fair = [
+        TemporalFairness { strong: false, step: &wf_vars, enabled_pred: None },
+        TemporalFairness { strong: false, step: &wf_equiv, enabled_pred: None },
+    ];
+    let tspec = TemporalSpec { state_atoms: std::slice::from_ref(&done), action_atoms: &[], fairness: &fair };
+    let tproj =
+        message_count_temporal_projection_with_spec(&p, &cfg, &init, &next, CheckSpec::invariants_only(std::slice::from_ref(&inv)), tspec)
+            .expect("standalone temporal projection");
+    let tcert = sym::temporal_symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+        &p,
+        &cfg,
+        &init,
+        &next,
+        CheckSpec::invariants_only(std::slice::from_ref(&inv)),
+        tspec,
+        &groups,
+        &tproj.view,
+        None,
+    )
+    .expect("composed temporal symmetry certificate");
+    assert_eq!(tcert.kind, ProofCertKind::MessageCountTemporalSymmetry);
+    verify_lean_cert_ns(
+        "msg-count-sym-temp-lean",
+        &p,
+        &cfg,
+        &tproj,
+        (tcert.kind, &tcert.certificate),
+        "GeneratedMessageCountTemporalSymmetry",
+        &[
+            "msg_count_certificate",
+            "symmetry_certificate",
+            "orbit_key_equivalent",
+            "certificate",
+            "trace_projects",
+            "quotient_trace_lifts",
+            "temporal_optimization_correct",
+            "orbit_finite",
+            "quotient_lasso_lifts",
+        ],
+    );
+
+    // 1c. Asymmetric `WF_<<Cardinality(rcvd[p1])>>(Next)` refuses when `p1` moves,
+    //     yet succeeds when only `{p2, p3}` move (fixing `p1`).
+    let wf_asym = Expr::new(ExprKind::AngleAction { action: next.clone(), sub: asym_sub }, init.span);
+    let fair_asym = [TemporalFairness { strong: false, step: &wf_asym, enabled_pred: None }];
+    let tspec_asym = TemporalSpec { state_atoms: std::slice::from_ref(&done), action_atoms: &[], fairness: &fair_asym };
+    assert!(
+        sym::temporal_symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+            &p,
+            &cfg,
+            &init,
+            &next,
+            CheckSpec::invariants_only(std::slice::from_ref(&inv)),
+            tspec_asym,
+            &groups,
+            &tproj.view,
+            None,
+        )
+        .is_none(),
+        "asymmetric fairness subscript mentioning moved key p1 must refuse"
+    );
+    let fixed_p1_groups = vec![SymGroup::model(vec!["p2".into(), "p3".into()])];
+    assert!(
+        sym::temporal_symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+            &p,
+            &cfg,
+            &init,
+            &next,
+            CheckSpec::invariants_only(std::slice::from_ref(&inv)),
+            tspec_asym,
+            &fixed_p1_groups,
+            &tproj.view,
+            None,
+        )
+        .is_some(),
+        "asymmetric fairness subscript fixing p1 must certify under Permutations({{p2, p3}})"
+    );
+
+    // 1d. Mismatched `installed_view` must refuse.
+    let bogus_view = Expr::new(ExprKind::Tuple(vec![Expr::new(ExprKind::Var(VarId(0)), init.span)]), init.span);
+    assert!(
+        sym::symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+            &p,
+            &cfg,
+            &init,
+            &next,
+            CheckSpec::invariants_only(&[inv]),
+            &groups,
+            &bogus_view,
+            None,
+        )
+        .is_none(),
+        "mismatched installed_view must refuse"
+    );
+
+    // 2. Flat 3-tuple with 2 tags and `Int` scalarset (`0..N-1`) emits `sorts_valid`
+    //    and preserves `IntKey` on both outer index and inner `Int` tag while keeping leaf counts `Plain`.
+    let tuple_tla = r#"---- MODULE TupleZeroBased ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS N
+VARIABLES pc, bcast, rcvd
+Proc == 0..(N - 1)
+Msg == {"echo", "ready"} \X Proc \X Proc
+Init == pc = [p \in Proc |-> "init"] /\ bcast = {} /\ rcvd = [p \in Proc |-> {}]
+Next ==
+  (\E p \in Proc : pc[p] = "init" /\ \E q \in Proc : bcast' = bcast \cup {<<"echo", q, p>>} /\ pc' = [pc EXCEPT ![p] = "sent"] /\ UNCHANGED rcvd)
+  \/ (\E p \in Proc : \E m \in bcast \ rcvd[p] : rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}] /\ UNCHANGED <<pc, bcast>>)
+  \/ (\E p \in Proc : pc[p] = "sent" /\ \E q \in Proc : Cardinality({m \in rcvd[p] : m[1] = "echo" /\ m[2] = q}) >= 2 /\ pc' = [pc EXCEPT ![p] = "done"] /\ UNCHANGED <<bcast, rcvd>>)
+  \/ UNCHANGED <<<<bcast, rcvd>>, pc>>
+TypeOK == pc \in [Proc -> {"init", "sent", "done"}] /\ bcast \subseteq Msg /\ rcvd \in [Proc -> SUBSET Msg] /\ \A p \in Proc : rcvd[p] \subseteq bcast
+====
+"#;
+    let tuple_cfg = "CONSTANTS N = 2\nINIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    let (mut tp, tcfg) = load_spec("msg-count-sym-tuple0", tuple_tla, tuple_cfg);
+    let (ti, tn, tinv) = (def_call(&mut tp, "Init"), def_call(&mut tp, "Next"), def_call(&mut tp, "TypeOK"));
+    let t_proj = message_count_projection_with_spec(&tp, &tcfg, &ti, &tn, CheckSpec::invariants_only(std::slice::from_ref(&tinv)))
+        .expect("TupleZeroBased standalone projection");
+    let int_group = vec![SymGroup::int_def("Proc", vec![0, 1])];
+    let t_sym = sym::symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+        &tp,
+        &tcfg,
+        &ti,
+        &tn,
+        CheckSpec::invariants_only(&[tinv]),
+        &int_group,
+        &t_proj.view,
+        None,
+    )
+    .expect("TupleZeroBased Int scalarset composed certificate");
+    assert_eq!(t_sym.kind, ProofCertKind::MessageCountSymmetry);
+    assert!(t_sym.var_layouts.is_some(), "Int scalarset must return concrete var_layouts");
+    let expected_count_layout = ScalarsetLayout::Func {
+        dom: Box::new(ScalarsetLayout::IntKey(0)),
+        range: Box::new(ScalarsetLayout::Func {
+            dom: Box::new(ScalarsetLayout::Plain),
+            range: Box::new(ScalarsetLayout::Func { dom: Box::new(ScalarsetLayout::IntKey(0)), range: Box::new(ScalarsetLayout::Plain) }),
+        }),
+    };
+    let Some(ScalarsetLayout::Tuple(slots)) = &t_sym.view_layout else {
+        panic!("expected Tuple view_layout, got {:?}", t_sym.view_layout);
+    };
+    assert_eq!(slots[2], expected_count_layout, "view_layout must canonicalize IntKey index+tag and keep leaf counts Plain");
+    verify_lean_cert_ns(
+        "msg-count-sym-tuple0-lean",
+        &tp,
+        &tcfg,
+        &t_proj,
+        (t_sym.kind, &t_sym.certificate),
+        "GeneratedMessageCountSymmetry",
+        &["sorts_valid", "msg_count_certificate", "symmetry_certificate", "orbit_key_equivalent", "certificate", "optimization_correct"],
+    );
+}
+
+#[test]
+fn composed_filtered_receive_and_subset_spellings() {
+    use crate::optimize::phase::spec::SymGroup;
+
+    let cases: &[(&str, &str)] = &[
+        ("guard-filter", r#"\E m \in bcast \ rcvd[p] : m.type = "echo" /\ rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]"#),
+        ("diff-setfilter", r#"\E m \in {x \in bcast \ rcvd[p] : x.type = "echo"} : rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]"#),
+        ("pool-setfilter-diff", r#"\E m \in {x \in bcast : x.type = "echo"} \ rcvd[p] : rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]"#),
+        (
+            "outer-msg-setfilter",
+            r#"\E m \in {x \in Msg : x.type = "echo"} : m \in bcast \ rcvd[p] /\ rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]"#,
+        ),
+        ("subset-setfilter", r#"\E S \in SUBSET {x \in bcast \ rcvd[p] : x.type = "echo"} : rcvd' = [rcvd EXCEPT ![p] = @ \cup S]"#),
+    ];
+    let cfg_src = "CONSTANTS Proc = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    let groups = vec![SymGroup::model(vec!["p1".into(), "p2".into()])];
+
+    let mut baseline_single_cert: Option<String> = None;
+    for &(label, recv_line) in cases {
+        let tla = format!(
+            r#"---- MODULE FilteredRecvSym ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS Proc
+VARIABLES pc, bcast, rcvd
+Msg == [type : {{"echo", "ready"}}, sndr : Proc]
+Init == pc = [p \in Proc |-> "init"] /\ bcast = {{}} /\ rcvd = [p \in Proc |-> {{}}]
+Send(p) == pc[p] = "init" /\ bcast' = bcast \cup {{[type |-> "echo", sndr |-> p]}} /\ pc' = [pc EXCEPT ![p] = "sent"] /\ UNCHANGED rcvd
+Recv(p) == ({recv_line}) /\ UNCHANGED <<pc, bcast>>
+Decide(p) ==
+  /\ pc[p] = "sent"
+  /\ Cardinality({{m \in rcvd[p] : m.type = "echo"}}) >= 2
+  /\ bcast' = bcast \cup {{[type |-> "ready", sndr |-> p]}}
+  /\ pc' = [pc EXCEPT ![p] = "done"]
+  /\ UNCHANGED rcvd
+Next == (\E p \in Proc : Send(p) \/ Recv(p) \/ Decide(p)) \/ UNCHANGED <<<<bcast, rcvd>>, pc>>
+TypeOK == pc \in [Proc -> {{"init", "sent", "done"}}] /\ bcast \subseteq Msg /\ rcvd \in [Proc -> SUBSET Msg] /\ \A p \in Proc : rcvd[p] \subseteq bcast
+====
+"#
+        );
+        let (mut prog, cfg) = load_spec(&format!("msg-count-sym-filt-{label}"), &tla, cfg_src);
+        let (init, next, inv) = (def_call(&mut prog, "Init"), def_call(&mut prog, "Next"), def_call(&mut prog, "TypeOK"));
+        let cspec = CheckSpec::invariants_only(std::slice::from_ref(&inv));
+        let proj = message_count_projection_with_spec(&prog, &cfg, &init, &next, cspec)
+            .unwrap_or_else(|| panic!("{label}: standalone message-count projection must succeed"));
+        let cert = sym::symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+            &prog, &cfg, &init, &next, cspec, &groups, &proj.view, None,
+        )
+        .unwrap_or_else(|| panic!("{label}: composed message-count symmetry certificate must succeed"));
+        assert_eq!(cert.kind, ProofCertKind::MessageCountSymmetry, "{label}");
+        if label != "subset-setfilter" {
+            if let Some(ref exp) = baseline_single_cert {
+                assert_eq!(&cert.certificate, exp, "{label}: single-insert filtered spellings must lower to identical Lean cert");
+            } else {
+                baseline_single_cert = Some(cert.certificate.clone());
+            }
+        }
+        if matches!(label, "diff-setfilter" | "subset-setfilter") {
+            verify_lean_cert_ns(
+                &format!("msg-count-sym-filt-lean-{label}"),
+                &prog,
+                &cfg,
+                &proj,
+                (cert.kind, &cert.certificate),
+                "GeneratedMessageCountSymmetry",
+                &["msg_count_certificate", "symmetry_certificate", "orbit_key_equivalent", "certificate", "optimization_correct"],
+            );
+        }
     }
 }

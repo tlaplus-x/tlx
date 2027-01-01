@@ -917,3 +917,581 @@ AllDecided == <>(\A p \in Proc : pc[p] = "done")
         assert_eq!(distinct_states(&opt.stdout), distinct_states(&def.stdout));
     }
 }
+
+fn generated_states(out: &str) -> u64 {
+    let summary = tlx_testkit::cli::counts(out)
+        .into_iter()
+        .rev()
+        .find(|line| line.contains("states generated"))
+        .unwrap_or_else(|| panic!("missing generated-states summary in:\n{out}"));
+    summary
+        .split_whitespace()
+        .next()
+        .and_then(|tok| tok.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("failed to parse generated states from {summary:?}"))
+}
+
+#[test]
+fn composed_safety_and_constrained_auto_and_declared_symmetry() {
+    let spec = r#"---- MODULE MsgCountSymSafety ----
+EXTENDS TLC, Naturals, FiniteSets
+CONSTANTS Proc
+VARIABLES pc, bcast, rcvd
+vars == <<pc, bcast, rcvd>>
+Msg == [type : {"echo", "ready"}, sndr : Proc]
+Sym == Permutations(Proc)
+Init ==
+  /\ pc = [p \in Proc |-> "init"]
+  /\ bcast = {}
+  /\ rcvd = [p \in Proc |-> {}]
+SendEcho(p) ==
+  /\ pc[p] = "init"
+  /\ bcast' = bcast \cup {[type |-> "echo", sndr |-> p]}
+  /\ pc' = [pc EXCEPT ![p] = "sent"]
+  /\ UNCHANGED rcvd
+Recv(p) ==
+  /\ \E m \in bcast \ rcvd[p] : rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]
+  /\ UNCHANGED <<pc, bcast>>
+Decide(p) ==
+  /\ pc[p] = "sent"
+  /\ Cardinality({m \in rcvd[p] : m.type = "echo"}) >= 2
+  /\ bcast' = bcast \cup {[type |-> "ready", sndr |-> p]}
+  /\ pc' = [pc EXCEPT ![p] = "done"]
+  /\ UNCHANGED rcvd
+Next ==
+  (\E p \in Proc : SendEcho(p) \/ Recv(p) \/ Decide(p))
+  \/ UNCHANGED <<<<bcast, rcvd>>, pc>>
+TypeOK ==
+  /\ pc \in [Proc -> {"init", "sent", "done"}]
+  /\ bcast \subseteq Msg
+  /\ rcvd \in [Proc -> SUBSET Msg]
+  /\ \A p \in Proc : rcvd[p] \subseteq bcast
+StateLimit == \A p \in Proc : Cardinality(rcvd[p]) <= 2
+MonoRecv == \A p \in Proc : Cardinality(rcvd'[p]) >= Cardinality(rcvd[p])
+StepSafe == [][\A p \in Proc : pc[p] = "done" => pc'[p] = "done"]_vars
+NoDecide == \A p \in Proc : pc[p] /= "done"
+====
+"#;
+
+    let cases: &[(&str, &str, bool, bool)] = &[
+        ("auto-model", "CONSTANTS Proc = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n", false, false),
+        (
+            "auto-int-constr",
+            "CONSTANTS Proc = {1, 2}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCONSTRAINT StateLimit\nACTION_CONSTRAINT MonoRecv\nPROPERTY StepSafe\nCHECK_DEADLOCK FALSE\n",
+            true,
+            true,
+        ),
+        (
+            "declared-model",
+            "CONSTANTS Proc = {p1, p2}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+            false,
+            false,
+        ),
+    ];
+    for &(label, cfg, is_int, is_constr) in cases {
+        let dir = tlx_testkit::TempDir::with_spec(&format!("msg-count-sym-{label}"), spec, cfg);
+        let proof_dir = dir.join("proofs");
+        for (tier, tier_args) in CHECK_TIERS {
+            let tlc = run_tlx(&dir, "MsgCountSymSafety.tla", &[tier_args[0], "-tlc"]);
+            let sym_only = run_tlx(&dir, "MsgCountSymSafety.tla", &[tier_args[0], "-noproject"]);
+            let proj_only = run_tlx(&dir, "MsgCountSymSafety.tla", &[tier_args[0], "-noautosymmetry"]);
+            let def = run_tlx(&dir, "MsgCountSymSafety.tla", &[tier_args[0]]);
+            let opt = tlx_testkit::tlx_default!()
+                .check("MsgCountSymSafety.tla")
+                .args(tier_args)
+                .args(["-optimize", "-proofdir"])
+                .arg(&proof_dir)
+                .env("TLX_PARANOID", "1")
+                .dir(&dir)
+                .timeout(Duration::from_secs(60))
+                .run();
+            for (name, run) in [("tlc", &tlc), ("sym_only", &sym_only), ("proj_only", &proj_only), ("def", &def), ("opt", &opt)] {
+                assert_eq!(run.code, 0, "{label} {tier} {name}: {}", run.text());
+            }
+            assert!(def.stdout.contains("message-count-projection"), "{label} {tier} def: {}", def.text());
+            assert!(def.stdout.contains("composed with symmetry Permutations(Proc)"), "{label} {tier} def: {}", def.text());
+            assert!(opt.stdout.contains("message-count-projection"), "{label} {tier} opt: {}", opt.text());
+            assert!(opt.stdout.contains("composed with symmetry Permutations(Proc)"), "{label} {tier} opt: {}", opt.text());
+
+            let (d_sym, g_sym) = (distinct_states(&sym_only.stdout), generated_states(&sym_only.stdout));
+            let (d_def, g_def) = (distinct_states(&def.stdout), generated_states(&def.stdout));
+            let (d_opt, g_opt) = (distinct_states(&opt.stdout), generated_states(&opt.stdout));
+            assert!(d_def < d_sym, "{label} {tier}: composed ({d_def}) must beat symmetry-only ({d_sym})");
+            assert!(g_def < g_sym, "{label} {tier}: composed gen ({g_def}) must beat symmetry-only gen ({g_sym})");
+            assert_eq!(d_def, d_opt, "{label} {tier}: default and -optimize distinct counts must agree");
+            assert_eq!(g_def, g_opt, "{label} {tier}: default and -optimize generated counts must agree");
+            if !cfg.contains("SYMMETRY Sym") {
+                let d_proj = distinct_states(&proj_only.stdout);
+                assert!(d_def < d_proj, "{label} {tier}: composed ({d_def}) must beat projection-only ({d_proj})");
+            }
+        }
+        let lean = read_generated_lean(&proof_dir);
+        assert!(lean.contains("namespace TlxOptimization.GeneratedMessageCountSymmetry"), "{label}");
+        assert!(lean.contains("theorem msg_count_certificate"), "{label}");
+        assert!(lean.contains("theorem symmetry_certificate"), "{label}");
+        assert!(lean.contains("theorem orbit_key_equivalent"), "{label}");
+        if is_int {
+            assert!(lean.contains("theorem sorts_valid"), "{label}");
+        }
+        if is_constr {
+            assert!(lean.contains("theorem msg_count_constrained_certificate"), "{label}");
+            assert!(lean.contains("theorem symmetry_constrained_certificate"), "{label}");
+        }
+    }
+
+    for (label, cfg) in [
+        ("bad-auto", "CONSTANTS Proc = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT NoDecide\nCHECK_DEADLOCK FALSE\n"),
+        ("bad-declared", "CONSTANTS Proc = {p1, p2}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT NoDecide\nCHECK_DEADLOCK FALSE\n"),
+    ] {
+        let dir = tlx_testkit::TempDir::with_spec(&format!("msg-count-sym-{label}"), spec, cfg);
+        for (tier, tier_args) in CHECK_TIERS {
+            let tlc = run_tlx(&dir, "MsgCountSymSafety.tla", &[tier_args[0], "-tlc"]);
+            let def = run_tlx(&dir, "MsgCountSymSafety.tla", &[tier_args[0]]);
+            assert_eq!(tlc.code, 12, "{label} {tier} tlc: {}", tlc.text());
+            assert_eq!(def.code, 12, "{label} {tier} def: {}", def.text());
+            assert!(def.stdout.contains("message-count-projection"), "{label} {tier}: {}", def.text());
+            assert!(def.stdout.contains("composed with symmetry Permutations(Proc)"), "{label} {tier}: {}", def.text());
+            assert!(def.text().contains("Invariant NoDecide is violated"), "{label} {tier}: {}", def.text());
+            assert!(def.text().contains("sndr"), "{label} {tier}: concrete trace must keep concrete records:\n{}", def.text());
+        }
+    }
+}
+
+#[test]
+fn composed_temporal_liveness_auto_and_declared_symmetry_and_lasso_lifting() {
+    let consensus = r#"---- MODULE CompLiveCons ----
+EXTENDS TLC, Naturals, FiniteSets
+CONSTANTS Proc, Values
+VARIABLES pc, val, bcast, rcvd
+vars == <<pc, val, bcast, rcvd>>
+Msg == [type : {"propose"}, v : Values, sndr : Proc]
+Sym == Permutations(Proc) \cup Permutations(Values)
+Init ==
+  /\ val \in [Proc -> Values]
+  /\ pc = [p \in Proc |-> "propose"]
+  /\ bcast = {}
+  /\ rcvd = [p \in Proc |-> {}]
+Propose(p) ==
+  /\ pc[p] = "propose"
+  /\ bcast' = bcast \cup {[type |-> "propose", v |-> val[p], sndr |-> p]}
+  /\ pc' = [pc EXCEPT ![p] = "wait"]
+  /\ UNCHANGED <<val, rcvd>>
+Recv(p) ==
+  /\ \E m \in bcast \ rcvd[p] : rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]
+  /\ UNCHANGED <<pc, val, bcast>>
+Decide(p) ==
+  /\ pc[p] = "wait"
+  /\ \E v \in Values : Cardinality({m \in rcvd[p] : m.type = "propose" /\ m.v = v}) >= 2
+  /\ pc' = [pc EXCEPT ![p] = "done"]
+  /\ UNCHANGED <<val, bcast, rcvd>>
+Next == \E p \in Proc : Propose(p) \/ Recv(p) \/ Decide(p)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+TypeOK ==
+  /\ val \in [Proc -> Values]
+  /\ pc \in [Proc -> {"propose", "wait", "done"}]
+  /\ bcast \subseteq Msg
+  /\ rcvd \in [Proc -> SUBSET Msg]
+  /\ \A p \in Proc : rcvd[p] \subseteq bcast
+EventuallyDone == <>(\A p \in Proc : pc[p] = "done")
+====
+"#;
+
+    for (label, cfg, has_decl) in [
+        (
+            "auto",
+            "CONSTANTS\n  Proc = {p1, p2, p3}\n  Values = {v1, v2}\nSPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTY EventuallyDone\nCHECK_DEADLOCK FALSE\n",
+            false,
+        ),
+        (
+            "declared",
+            "CONSTANTS\n  Proc = {p1, p2, p3}\n  Values = {v1, v2}\nSYMMETRY Sym\nSPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTY EventuallyDone\nCHECK_DEADLOCK FALSE\n",
+            true,
+        ),
+    ] {
+        let dir = tlx_testkit::TempDir::with_spec(&format!("msg-count-sym-live-{label}"), consensus, cfg);
+        let proof_dir = dir.join("proofs");
+        for (tier, tier_args) in CHECK_TIERS {
+            let sym_only = run_tlx(&dir, "CompLiveCons.tla", &[tier_args[0], "-noproject"]);
+            let def = run_tlx(&dir, "CompLiveCons.tla", &[tier_args[0]]);
+            let opt = tlx_testkit::tlx_default!()
+                .check("CompLiveCons.tla")
+                .args(tier_args)
+                .args(["-optimize", "-proofdir"])
+                .arg(&proof_dir)
+                .env("TLX_PARANOID", "1")
+                .dir(&dir)
+                .timeout(Duration::from_secs(60))
+                .run();
+            assert_eq!(sym_only.code, 0, "{label} {tier} sym_only: {}", sym_only.text());
+            assert_eq!(def.code, 0, "{label} {tier} def: {}", def.text());
+            assert_eq!(opt.code, 0, "{label} {tier} opt: {}", opt.text());
+            assert!(def.stdout.contains("message-count-projection"), "{label} {tier}: {}", def.text());
+            assert!(def.stdout.contains("safety and liveness checks"), "{label} {tier}: {}", def.text());
+            assert!(def.stdout.contains("composed with symmetry"), "{label} {tier}: {}", def.text());
+            let d_sym = distinct_states(&sym_only.stdout);
+            let d_def = distinct_states(&def.stdout);
+            let d_opt = distinct_states(&opt.stdout);
+            assert!(d_def < d_sym, "{label} {tier}: composed ({d_def}) must beat symmetry-only ({d_sym})");
+            assert_eq!(d_def, d_opt, "{label} {tier}: default and -optimize must match");
+            if !has_decl {
+                let proj_only = run_tlx(&dir, "CompLiveCons.tla", &[tier_args[0], "-noautosymmetry"]);
+                assert_eq!(proj_only.code, 0, "{label} {tier} proj_only: {}", proj_only.text());
+                assert!(d_def < distinct_states(&proj_only.stdout), "{label} {tier}: composed must beat projection-only");
+            }
+        }
+        let lean = read_generated_lean(&proof_dir);
+        assert!(lean.contains("namespace TlxOptimization.GeneratedMessageCountTemporalSymmetry"), "{label}");
+        assert!(lean.contains("theorem temporal_optimization_correct"), "{label}");
+        assert!(lean.contains("theorem quotient_lasso_lifts"), "{label}");
+        assert!(lean.contains("theorem orbit_finite"), "{label}");
+    }
+
+    let cycling = r#"---- MODULE CompLiveCycle ----
+EXTENDS TLC, Naturals, FiniteSets
+CONSTANTS Proc
+VARIABLES pc, tick, bcast, rcvd
+vars == <<pc, tick, bcast, rcvd>>
+Msg == [type : {"echo"}, sndr : Proc]
+Sym == Permutations(Proc)
+Init == pc = [p \in Proc |-> "init"] /\ tick = 0 /\ bcast = {} /\ rcvd = [p \in Proc |-> {}]
+SendEcho(p) == pc[p] = "init" /\ bcast' = bcast \cup {[type |-> "echo", sndr |-> p]} /\ pc' = [pc EXCEPT ![p] = "sent"] /\ UNCHANGED <<tick, rcvd>>
+Recv(p) == (\E m \in bcast \ rcvd[p] : rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]) /\ UNCHANGED <<pc, tick, bcast>>
+Decide(p) == pc[p] = "sent" /\ Cardinality({m \in rcvd[p] : m.type = "echo"}) >= 2 /\ pc' = [pc EXCEPT ![p] = "done"] /\ UNCHANGED <<tick, bcast, rcvd>>
+FlipTick == (\A p \in Proc : pc[p] = "done") /\ tick' = 1 - tick /\ UNCHANGED <<pc, bcast, rcvd>>
+Next == (\E p \in Proc : SendEcho(p) \/ Recv(p) \/ Decide(p)) \/ FlipTick
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+AlwaysEventuallyInit == []<>(\E p \in Proc : pc[p] = "init")
+====
+"#;
+    for (label, cfg) in [
+        ("auto", "CONSTANTS Proc = {p1, p2}\nSPECIFICATION Spec\nPROPERTY AlwaysEventuallyInit\nCHECK_DEADLOCK FALSE\n"),
+        ("declared", "CONSTANTS Proc = {p1, p2}\nSYMMETRY Sym\nSPECIFICATION Spec\nPROPERTY AlwaysEventuallyInit\nCHECK_DEADLOCK FALSE\n"),
+    ] {
+        let dir = tlx_testkit::TempDir::with_spec(&format!("msg-count-sym-cycle-{label}"), cycling, cfg);
+        for (tier, tier_args) in CHECK_TIERS {
+            let tlc = run_tlx(&dir, "CompLiveCycle.tla", &[tier_args[0], "-tlc"]);
+            let def = run_tlx(&dir, "CompLiveCycle.tla", &[tier_args[0]]);
+            assert_eq!(tlc.code, 13, "{label} {tier} tlc: {}", tlc.text());
+            assert_eq!(def.code, 13, "{label} {tier} def: {}", def.text());
+            assert!(def.stdout.contains("message-count-projection"), "{label} {tier}: {}", def.text());
+            assert!(def.stdout.contains("composed with symmetry Permutations(Proc)"), "{label} {tier}: {}", def.text());
+            assert!(def.text().contains("Temporal property AlwaysEventuallyInit was violated"), "{label} {tier}: {}", def.text());
+            assert!(def.text().contains("Back to state"), "{label} {tier}: expected periodic lasso:\n{}", def.text());
+        }
+    }
+}
+
+#[test]
+fn composed_tuple_two_tags_int_scalarsets_computed_fairness_and_negative_refusals() {
+    // 1. Flat 3-tuple with 2 tags across both `1..N` and `0..(N - 1)` Int scalarsets.
+    for (label, proc_def) in [("one-based", "1..N"), ("zero-based", "0..(N - 1)")] {
+        let spec = format!(
+            r#"---- MODULE TupleTwoTagsCli ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS N
+VARIABLES pc, bcast, rcvd
+Proc == {proc_def}
+Msg == {{"echo", "ready"}} \X Proc \X Proc
+Init == pc = [p \in Proc |-> "init"] /\ bcast = {{}} /\ rcvd = [p \in Proc |-> {{}}]
+SendEcho(p) == pc[p] = "init" /\ (\E q \in Proc : bcast' = bcast \cup {{<<"echo", q, p>>}}) /\ pc' = [pc EXCEPT ![p] = "sent"] /\ UNCHANGED rcvd
+Recv(p) == (\E m \in bcast \ rcvd[p] : rcvd' = [rcvd EXCEPT ![p] = @ \cup {{m}}]) /\ UNCHANGED <<pc, bcast>>
+Decide(p) == pc[p] = "sent" /\ (\E q \in Proc : Cardinality({{m \in rcvd[p] : m[1] = "echo" /\ m[2] = q}}) >= 2) /\ pc' = [pc EXCEPT ![p] = "done"] /\ UNCHANGED <<bcast, rcvd>>
+Next == (\E p \in Proc : SendEcho(p) \/ Recv(p) \/ Decide(p)) \/ UNCHANGED <<<<bcast, rcvd>>, pc>>
+TypeOK == pc \in [Proc -> {{"init", "sent", "done"}}] /\ bcast \subseteq Msg /\ rcvd \in [Proc -> SUBSET Msg] /\ \A p \in Proc : rcvd[p] \subseteq bcast
+====
+"#
+        );
+        let cfg = "CONSTANTS N = 2\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+        let dir = tlx_testkit::TempDir::with_spec(&format!("msg-count-sym-tuple-{label}"), &spec, cfg);
+        let proof_dir = dir.join("proofs");
+        for (tier, tier_args) in CHECK_TIERS {
+            let tlc = run_tlx(&dir, "TupleTwoTagsCli.tla", &[tier_args[0], "-tlc"]);
+            let sym_only = run_tlx(&dir, "TupleTwoTagsCli.tla", &[tier_args[0], "-noproject"]);
+            let proj_only = run_tlx(&dir, "TupleTwoTagsCli.tla", &[tier_args[0], "-noautosymmetry"]);
+            let opt = tlx_testkit::tlx_default!()
+                .check("TupleTwoTagsCli.tla")
+                .args(tier_args)
+                .args(["-optimize", "-proofdir"])
+                .arg(&proof_dir)
+                .env("TLX_PARANOID", "1")
+                .dir(&dir)
+                .timeout(Duration::from_secs(60))
+                .run();
+            assert_eq!(tlc.code, 0, "{label} {tier} tlc: {}", tlc.text());
+            assert_eq!(opt.code, 0, "{label} {tier} opt: {}", opt.text());
+            assert!(opt.stdout.contains("message-count-projection"), "{label} {tier}: {}", opt.text());
+            assert!(opt.stdout.contains("composed with symmetry Permutations(Proc)"), "{label} {tier}: {}", opt.text());
+            let d_opt = distinct_states(&opt.stdout);
+            assert!(d_opt < distinct_states(&sym_only.stdout), "{label} {tier}: composed must beat sym-only");
+            assert!(d_opt < distinct_states(&proj_only.stdout), "{label} {tier}: composed must beat proj-only");
+        }
+        let lean = read_generated_lean(&proof_dir);
+        assert!(lean.contains("namespace TlxOptimization.GeneratedMessageCountSymmetry"), "{label}");
+        assert!(lean.contains("theorem sorts_valid"), "{label}");
+    }
+
+    // 2. Computed fairness subscript `WF_<<Cardinality(rcvd[p1])>>(Next)`:
+    //    - composes with automatic `Permutations(Workers)` when `Proc == {Leader} \cup Workers` (mixed SymDom),
+    //    - composes with declared `SYMMETRY Permutations(Proc \ {p1})` (fixed `p1`),
+    //    - fails closed under declared `SYMMETRY Permutations(Proc)` (moved `p1`),
+    //    - equivariant `WF_<<[p \in Proc |-> Cardinality(rcvd[p])]>>(Next)` composes with `Permutations(Proc)`.
+    let fair_sub_spec = r#"---- MODULE CompFairSub ----
+EXTENDS TLC, Naturals, FiniteSets
+CONSTANTS Proc, p1
+VARIABLES pc, bcast, rcvd
+vars == <<pc, bcast, rcvd>>
+Msg == [type : {"echo"}, sndr : Proc]
+SymAll == Permutations(Proc)
+SymFixed == Permutations(Proc \ {p1})
+Init == pc = [p \in Proc |-> "init"] /\ bcast = {} /\ rcvd = [p \in Proc |-> {}]
+Send(p) == pc[p] = "init" /\ bcast' = bcast \cup {[type |-> "echo", sndr |-> p]} /\ pc' = [pc EXCEPT ![p] = "sent"] /\ UNCHANGED rcvd
+Recv(p) == (\E m \in bcast \ rcvd[p] : rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]) /\ UNCHANGED <<pc, bcast>>
+Decide(p) == pc[p] = "sent" /\ Cardinality({m \in rcvd[p] : m.type = "echo"}) >= 2 /\ pc' = [pc EXCEPT ![p] = "done"] /\ UNCHANGED <<bcast, rcvd>>
+Next == \E p \in Proc : Send(p) \/ Recv(p) \/ Decide(p)
+SpecFixed == Init /\ [][Next]_vars /\ WF_vars(Next) /\ WF_<<Cardinality(rcvd[p1])>>(Next)
+SpecEquiv == Init /\ [][Next]_vars /\ WF_vars(Next) /\ WF_<<[p \in Proc |-> Cardinality(rcvd[p])]>>(Next)
+EventuallyDone == <>(\A p \in Proc : pc[p] = "done")
+====
+"#;
+    let fair_mixed_spec = r#"---- MODULE CompFairMixed ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS Leader, Workers
+VARIABLES pc, bcast, rcvd
+vars == <<pc, bcast, rcvd>>
+Proc == {Leader} \cup Workers
+Msg == [type : {"echo"}, sndr : Proc]
+Init == pc = [p \in Proc |-> "init"] /\ bcast = {} /\ rcvd = [p \in Proc |-> {}]
+Send(p) == pc[p] = "init" /\ bcast' = bcast \cup {[type |-> "echo", sndr |-> p]} /\ pc' = [pc EXCEPT ![p] = "sent"] /\ UNCHANGED rcvd
+Recv(p) == (\E m \in bcast \ rcvd[p] : rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]) /\ UNCHANGED <<pc, bcast>>
+Decide(p) == pc[p] = "sent" /\ Cardinality({m \in rcvd[p] : m.type = "echo"}) >= 2 /\ pc' = [pc EXCEPT ![p] = "done"] /\ UNCHANGED <<bcast, rcvd>>
+Next == \E p \in Proc : Send(p) \/ Recv(p) \/ Decide(p)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next) /\ WF_<<Cardinality(rcvd[Leader])>>(Next)
+EventuallyDone == <>(\A p \in Proc : pc[p] = "done")
+====
+"#;
+    for (label, file, tla, cfg, expected_group) in [
+        (
+            "fixed-leader-auto",
+            "CompFairMixed.tla",
+            fair_mixed_spec,
+            "CONSTANTS Leader = p1\n  Workers = {p2, p3}\nSPECIFICATION Spec\nPROPERTY EventuallyDone\nCHECK_DEADLOCK FALSE\n",
+            Some("Permutations(Workers)"),
+        ),
+        (
+            "fixed-p1-declared",
+            "CompFairSub.tla",
+            fair_sub_spec,
+            "CONSTANTS Proc = {p1, p2, p3}\n  p1 = p1\nSYMMETRY SymFixed\nSPECIFICATION SpecFixed\nPROPERTY EventuallyDone\nCHECK_DEADLOCK FALSE\n",
+            Some("Permutations({p2, p3})"),
+        ),
+        (
+            "moved-p1-refuses",
+            "CompFairSub.tla",
+            fair_sub_spec,
+            "CONSTANTS Proc = {p1, p2}\n  p1 = p1\nSYMMETRY SymAll\nSPECIFICATION SpecFixed\nPROPERTY EventuallyDone\nCHECK_DEADLOCK FALSE\n",
+            None,
+        ),
+        (
+            "equiv-map",
+            "CompFairSub.tla",
+            fair_sub_spec,
+            "CONSTANTS Proc = {p1, p2}\n  p1 = p1\nSPECIFICATION SpecEquiv\nPROPERTY EventuallyDone\nCHECK_DEADLOCK FALSE\n",
+            Some("Permutations(Proc)"),
+        ),
+    ] {
+        let dir = tlx_testkit::TempDir::with_spec(&format!("msg-count-sym-fair-{label}"), tla, cfg);
+        let proof_dir = dir.join("proofs");
+        for (tier, tier_args) in CHECK_TIERS {
+            let opt = tlx_testkit::tlx_default!()
+                .check(file)
+                .args(tier_args)
+                .args(["-optimize", "-proofdir"])
+                .arg(&proof_dir)
+                .env("TLX_PARANOID", "1")
+                .dir(&dir)
+                .timeout(Duration::from_secs(60))
+                .run();
+            assert_eq!(opt.code, 0, "{label} {tier}: {}", opt.text());
+            if let Some(group) = expected_group {
+                assert!(opt.stdout.contains("message-count-projection"), "{label} {tier}: {}", opt.text());
+                assert!(opt.stdout.contains(group), "{label} {tier}: expected {group} in:\n{}", opt.text());
+            } else {
+                assert!(!opt.stdout.contains("message-count-projection"), "{label} {tier} must fail closed:\n{}", opt.text());
+            }
+        }
+        if expected_group.is_some() {
+            let lean = read_generated_lean(&proof_dir);
+            assert!(lean.contains("namespace TlxOptimization.GeneratedMessageCountTemporalSymmetry"), "{label}");
+        }
+    }
+
+    // 3. Negative refusals under active symmetry (`ObsSndr`, `Routes`, `Pool`, `Pair`, `Sentinel`)
+    //    must refuse `message-count-projection` and match `-tlc` exit codes on both tiers.
+    let neg_cases: &[(&str, &str, &str, i32)] = &[
+        (
+            "ObsSndrSym",
+            r#"---- MODULE ObsSndrSym ----
+EXTENDS TLC, Naturals, FiniteSets
+CONSTANTS Proc
+VARIABLES bcast, rcvd
+Sym == Permutations(Proc)
+Init == bcast = {[type |-> "a", sndr |-> p] : p \in Proc} /\ rcvd = [p \in Proc |-> {}]
+Next == (\E p \in Proc : \E m \in bcast \ rcvd[p] : m.sndr /= p /\ rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}] /\ UNCHANGED bcast) \/ UNCHANGED <<bcast, rcvd>>
+Inv == \A p \in Proc : \A m \in rcvd[p] : m.sndr /= p
+====
+"#,
+            "CONSTANTS Proc = {p1, p2}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            0,
+        ),
+        (
+            "RoutesSym",
+            r#"---- MODULE RoutesSym ----
+EXTENDS TLC, Naturals, FiniteSets
+CONSTANTS Proc
+VARIABLES bcast, rcvd, route
+Sym == Permutations(Proc)
+Init == bcast = {[type |-> "a", sndr |-> p] : p \in Proc} /\ rcvd = [p \in Proc |-> {}] /\ route = [p \in Proc |-> p]
+Next == \E m \in bcast : rcvd' = [j \in Proc |-> IF j = route[j] THEN rcvd[j] \cup {m} ELSE rcvd[j]] /\ UNCHANGED <<bcast, route>>
+Inv == \A p \in Proc : Cardinality(rcvd[p]) <= 2
+====
+"#,
+            "CONSTANTS Proc = {p1, p2}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            0,
+        ),
+        (
+            "PoolSym",
+            r#"---- MODULE PoolSym ----
+EXTENDS TLC, Naturals, FiniteSets
+CONSTANTS Proc
+VARIABLES flag, rcvd
+Sym == Permutations(Proc)
+StepFlag == flag = 0 /\ flag' = 1
+DynPool == IF ENABLED StepFlag THEN {[type |-> "a", sndr |-> p] : p \in Proc} ELSE {}
+Init == flag = 0 /\ rcvd = {}
+Next == (\E m \in DynPool \ rcvd : rcvd' = rcvd \cup {m} /\ UNCHANGED flag) \/ (flag = 0 /\ flag' = 1 /\ UNCHANGED rcvd)
+Inv == Cardinality(rcvd) <= 2
+====
+"#,
+            "CONSTANTS Proc = {p1, p2}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            0,
+        ),
+        (
+            "PairSym",
+            r#"---- MODULE PairSym ----
+EXTENDS TLC, Naturals, FiniteSets
+CONSTANTS Proc
+VARIABLES pool, rcvd
+Sym == Permutations(Proc)
+Msg == (Proc \X Proc) \X {0}
+Init == pool = Msg /\ rcvd = {}
+Next == (\E m \in pool \ rcvd : rcvd' = rcvd \cup {m} /\ UNCHANGED pool) \/ UNCHANGED <<pool, rcvd>>
+Inv == rcvd \in SUBSET Msg /\ Cardinality({m \in rcvd : m[2] = 0}) <= 4
+====
+"#,
+            "CONSTANTS Proc = {p1, p2}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            0,
+        ),
+        (
+            "SentinelSym",
+            r#"---- MODULE SentinelSym ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS N
+VARIABLES bcast, rcvd, stepped
+Proc == 1..N
+Init == bcast = {[type |-> "a", sndr |-> p] : p \in Proc} /\ rcvd = [p \in Proc |-> {}] /\ stepped = FALSE
+Next == \E i \in 0..N, m \in bcast : rcvd' = [j \in Proc |-> IF j = i THEN rcvd[j] \cup {m} ELSE rcvd[j]] /\ stepped' = TRUE /\ UNCHANGED bcast
+Inv == stepped => (Cardinality(rcvd[1]) + Cardinality(rcvd[2]) > 0)
+====
+"#,
+            "CONSTANTS N = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            12,
+        ),
+    ];
+    for &(name, tla, cfg, expected_code) in neg_cases {
+        let dir = tlx_testkit::TempDir::with_spec(&format!("msg-count-sym-neg-{name}"), tla, cfg);
+        let file = format!("{name}.tla");
+        for (tier, tier_args) in CHECK_TIERS {
+            let tlc = run_tlx(&dir, &file, &[tier_args[0], "-tlc"]);
+            let def = run_tlx(&dir, &file, &[tier_args[0]]);
+            let opt = run_tlx(&dir, &file, &[tier_args[0], "-optimize"]);
+            assert_eq!(tlc.code, expected_code, "{name} {tier} tlc: {}", tlc.text());
+            assert_eq!(def.code, tlc.code, "{name} {tier} def vs tlc: {}", def.text());
+            assert_eq!(opt.code, tlc.code, "{name} {tier} opt vs tlc: {}", opt.text());
+            assert!(!def.stdout.contains("message-count-projection"), "{name} {tier} def must refuse:\n{}", def.text());
+            assert!(!opt.stdout.contains("message-count-projection"), "{name} {tier} opt must refuse:\n{}", opt.text());
+        }
+    }
+}
+
+#[test]
+fn composed_filtered_receive_spellings_activation_and_counts() {
+    let single_cases: &[(&str, &str)] = &[
+        ("guard-filter", r#"\E m \in bcast \ rcvd[p] : m.type = "echo" /\ rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]"#),
+        ("diff-setfilter", r#"\E m \in {x \in bcast \ rcvd[p] : x.type = "echo"} : rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]"#),
+        ("pool-setfilter-diff", r#"\E m \in {x \in bcast : x.type = "echo"} \ rcvd[p] : rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]"#),
+        (
+            "outer-msg-setfilter",
+            r#"\E m \in {x \in Msg : x.type = "echo"} : m \in bcast \ rcvd[p] /\ rcvd' = [rcvd EXCEPT ![p] = @ \cup {m}]"#,
+        ),
+    ];
+    let subset_case =
+        ("subset-setfilter", r#"\E S \in SUBSET {x \in bcast \ rcvd[p] : x.type = "echo"} : rcvd' = [rcvd EXCEPT ![p] = @ \cup S]"#);
+    let cfg = "CONSTANTS Proc = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+
+    let run_case = |label: &str, recv_line: &str| -> (u64, u64, u64) {
+        let tla = format!(
+            "---- MODULE FilteredRecvCli ----\n\
+             EXTENDS Naturals, FiniteSets\n\
+             CONSTANTS Proc\n\
+             VARIABLES pc, bcast, rcvd\n\
+             Msg == [type : {{\"echo\", \"ready\"}}, sndr : Proc]\n\
+             Init == pc = [p \\in Proc |-> \"init\"] /\\ bcast = {{}} /\\ rcvd = [p \\in Proc |-> {{}}]\n\
+             Send(p) == pc[p] = \"init\" /\\ bcast' = bcast \\cup {{[type |-> \"echo\", sndr |-> p]}} /\\ pc' = [pc EXCEPT ![p] = \"sent\"] /\\ UNCHANGED rcvd\n\
+             Recv(p) == ({recv_line}) /\\ UNCHANGED <<pc, bcast>>\n\
+             Decide(p) == pc[p] = \"sent\" /\\ Cardinality({{m \\in rcvd[p] : m.type = \"echo\"}}) >= 2 /\\ bcast' = bcast \\cup {{[type |-> \"ready\", sndr |-> p]}} /\\ pc' = [pc EXCEPT ![p] = \"done\"] /\\ UNCHANGED rcvd\n\
+             Next == (\\E p \\in Proc : Send(p) \\/ Recv(p) \\/ Decide(p)) \\/ UNCHANGED <<<<bcast, rcvd>>, pc>>\n\
+             TypeOK == pc \\in [Proc -> {{\"init\", \"sent\", \"done\"}}] /\\ bcast \\subseteq Msg /\\ rcvd \\in [Proc -> SUBSET Msg] /\\ \\A p \\in Proc : rcvd[p] \\subseteq bcast\n\
+             ====\n"
+        );
+        let dir = tlx_testkit::TempDir::with_spec(&format!("msg-count-sym-filt-cli-{label}"), &tla, cfg);
+        let proof_dir = dir.join("proofs");
+        let mut counts = None;
+        for (tier, tier_args) in CHECK_TIERS {
+            let sym_only = run_tlx(&dir, "FilteredRecvCli.tla", &[tier_args[0], "-noproject"]);
+            let proj_only = run_tlx(&dir, "FilteredRecvCli.tla", &[tier_args[0], "-noautosymmetry"]);
+            let opt = tlx_testkit::tlx_default!()
+                .check("FilteredRecvCli.tla")
+                .args(tier_args)
+                .args(["-optimize", "-proofdir"])
+                .arg(&proof_dir)
+                .env("TLX_PARANOID", "1")
+                .dir(&dir)
+                .timeout(Duration::from_secs(60))
+                .run();
+            assert_eq!((sym_only.code, proj_only.code, opt.code), (0, 0, 0), "{label} {tier}: {}", opt.text());
+            assert!(
+                opt.stdout.contains("message-count-projection") && opt.stdout.contains("composed with symmetry Permutations(Proc)"),
+                "{label} {tier}: {}",
+                opt.text()
+            );
+            let c = (distinct_states(&opt.stdout), distinct_states(&sym_only.stdout), distinct_states(&proj_only.stdout));
+            assert!(c.0 < c.1 && c.0 < c.2, "{label} {tier}: composed {} must beat sym-only {} and proj-only {}", c.0, c.1, c.2);
+            if let Some(prev) = counts {
+                assert_eq!(prev, c, "{label} {tier}: tier counts must match");
+            }
+            counts = Some(c);
+        }
+        assert!(read_generated_lean(&proof_dir).contains("namespace TlxOptimization.GeneratedMessageCountSymmetry"), "{label}");
+        counts.unwrap()
+    };
+
+    let mut expected_single = None;
+    for &(label, recv_line) in single_cases {
+        let c = run_case(label, recv_line);
+        if let Some(exp) = expected_single {
+            assert_eq!(c, exp, "{label} must match baseline filtered-receive counts");
+        }
+        expected_single = Some(c);
+    }
+    let _ = run_case(subset_case.0, subset_case.1);
+}

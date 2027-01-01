@@ -64,7 +64,6 @@ impl InterpModel {
     ) -> Option<(&'static str, Vec<String>)> {
         let cfg = &self.ip.cfg;
         if self.compatibility
-            || !self.live.is_empty()
             || self.has_non_identity_view()
             || !self.possible.is_empty()
             || !self.postconditions.is_empty()
@@ -79,6 +78,20 @@ impl InterpModel {
         };
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
+        let full = mode == ProjectionMode::FullOptimize;
+        if !self.live.is_empty() {
+            let reified = self.live.reify_temporal(&self.ip)?;
+            let mut fair_buf = Vec::new();
+            let temporal = reified.as_temporal_spec(&mut fair_buf);
+            let projection =
+                tlx_sema::optimize::message_count_temporal_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec, temporal)?;
+            let needs_merge_witness = !full || spec.has_action_checks();
+            if needs_merge_witness && !self.projection_merges(&projection) {
+                return None;
+            }
+            let fields = self.install_automatic_projection("message-count-projection", projection, true);
+            return Some(("message-count-projection", fields));
+        }
         let (avoid_keys, avoid_ints) = self.moved_sym_keys_and_ints(sym_keys, sym_ints);
         let mut standalone_derived: Option<tlx_sema::optimize::FieldProjection> = None;
         if let Some(res) = tlx_sema::optimize::sequential_projection_with_spec_avoiding_keys(
@@ -90,7 +103,6 @@ impl InterpModel {
             &avoid_keys,
             &avoid_ints,
         ) {
-            let full = mode == ProjectionMode::FullOptimize;
             if let Some((rule, projection)) = self.gate_sequential_projection(res, &next, spec, &avoid_keys, full) {
                 if rule == "derived-state-projection" {
                     if let Some(fp) = self.prefer_merging_phase_field_over_derived(&next, spec, &avoid_keys, &avoid_ints, full) {
@@ -102,6 +114,13 @@ impl InterpModel {
                     let fields = self.install_automatic_projection(rule, projection, true);
                     return Some((rule, fields));
                 }
+            }
+        }
+        if let Some(projection) = tlx_sema::optimize::message_count_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec) {
+            let needs_merge_witness = !full || spec.has_action_checks();
+            if !needs_merge_witness || self.projection_merges(&projection) {
+                let fields = self.install_automatic_projection("message-count-projection", projection, true);
+                return Some(("message-count-projection", fields));
             }
         }
         if let Some(res) = self.apply_confluence_avoiding_keys(&avoid_keys, true) {
@@ -163,10 +182,20 @@ impl InterpModel {
         }
         let c = self.with_sym_cert_inputs(true, |next, spec, oracle| {
             if !self.live.is_empty() {
-                // Composed temporal projection × declared symmetry dispatches
-                // here once a temporal projection-symmetry certifier is wired;
-                // fail closed rather than calling safety-only certifiers.
-                return None;
+                let reified = self.live.reify_temporal(&self.ip)?;
+                let mut fair_buf = Vec::new();
+                let temporal = reified.as_temporal_spec(&mut fair_buf);
+                return tlx_sema::optimize::temporal_symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+                    &self.ip.prog,
+                    &self.ip.cfg,
+                    &self.init,
+                    next,
+                    spec,
+                    temporal,
+                    combined,
+                    self.view.as_ref()?,
+                    Some(oracle),
+                );
             }
             tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
                 &self.ip.prog,

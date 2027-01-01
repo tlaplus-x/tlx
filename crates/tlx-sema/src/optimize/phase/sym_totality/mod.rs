@@ -676,6 +676,12 @@ impl<'a> TotalityChecker<'a> {
         self.threshold_counters = counters;
     }
 
+    pub(crate) fn set_var_shape(&mut self, var: VarId, shape: Shape) {
+        if let Some(slot) = self.var_shapes.get_mut(var.idx()) {
+            *slot = shape;
+        }
+    }
+
     /// Check complete observations, constraints, action predicates, value-position expressions
     /// in `Init`/`Next`, and runtime orbit-canonicalizer comparability of all retained state variables.
     pub(crate) fn check_all_with_spec(&self, init_norm: &Expr, next_norm: &Expr, spec: super::CheckSpec<'_>, omitted: &[VarId]) -> bool {

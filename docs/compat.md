@@ -22,7 +22,7 @@ space and equivalent counterexamples. Command line and output format are outside
   ([usage.md](usage.md) section 6.3) and Class-A machine-integer-preserving certified reductions
   (`derived-state-projection` for compound derived coordinates, `unobserved-state-projection`,
   merge-witnessed `phase-field-projection`, their sequential composition
-  `sequential-state-projection`, merge-witnessed standalone `message-count-projection`, statically
+  `sequential-state-projection`, merge-witnessed `message-count-projection`, statically
   `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`; disabled by
   `-noproject`),
   while `-optimize` adds mathematical-integer counter saturation and the heavier structural

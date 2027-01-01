@@ -7,8 +7,8 @@ use tlx_front::cfg::Config;
 use crate::hir::Expr;
 use crate::Program;
 
-use super::spec::{CertifiedSymmetry, CheckSpec, ProofCertificate, SymGroup, SymGroupKind};
-use super::{choose_sym, compose, equiv_sym, liveness, threshold};
+use super::spec::{CertifiedSymmetry, CheckSpec, ProofCertificate, SymGroup, SymGroupKind, TemporalSpec};
+use super::{choose_sym, compose, equiv_sym, liveness, msg_count, threshold};
 
 /// Standard safety, stuttering, counterexample-lifting, and deadlock theorems
 /// audited with `#print axioms` on every generated certificate.
@@ -661,6 +661,33 @@ pub fn symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
             program, cfg, init, next, spec, groups, view, oracle,
         )
     })
+    .or_else(|| {
+        msg_count::sym::symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+            program, cfg, init, next, spec, groups, view, oracle,
+        )
+    })
+}
+
+/// Certify a temporal structural projection followed by equivariant temporal
+/// symmetry (`MessageCountSymCertificate`) for `Model`, opaque `Str`, and
+/// sort-separated `Int` scalarset groups, returning concrete per-variable
+/// [`super::ScalarsetLayout`]s and the projected `VIEW` layout whenever any
+/// `SymGroupKind::Int` group is present.
+#[allow(clippy::too_many_arguments)]
+pub fn temporal_symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    temporal: TemporalSpec<'_>,
+    groups: &[SymGroup],
+    view: &Expr,
+    oracle: Option<&dyn equiv_sym::ConstOracle>,
+) -> Option<CertifiedSymmetry> {
+    msg_count::sym::temporal_symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+        program, cfg, init, next, spec, temporal, groups, view, oracle,
+    )
 }
 
 /// Certify a structural projection followed by symmetry covering invariants,

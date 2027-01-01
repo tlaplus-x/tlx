@@ -996,14 +996,23 @@ mod def_scoped_int_sym {
         let (plain_viol, plain_distinct) = run_with_liveness(&plain);
         assert!(!plain_viol, "Termination should hold");
 
+        let mut sym_only = load_model("MiniC1cs", tla, ok_cfg);
+        let sym_applied = autosym::apply_reductions(&mut sym_only, &ReductionOptions { noproject: true, ..Default::default() }).unwrap();
+        assert!(matches!(sym_applied.kind, ReductionKind::Applied { symmetry: Some(ref a), .. } if a.group == "Permutations(Proc)"));
+        assert!(sym_only.has_certified_temporal_symmetry());
+        assert!(sym_only.projection_certificate().unwrap().contains("GeneratedTemporalSymmetry"));
+        let (sym_viol, sym_distinct) = run_with_liveness(&sym_only);
+        assert!(!sym_viol);
+        assert!(sym_distinct < plain_distinct, "expected temporal symmetry reduction: {sym_distinct} < {plain_distinct}");
+
         let mut reduced = load_model("MiniC1cs", tla, ok_cfg);
         let applied = autosym::apply_reductions(&mut reduced, &ReductionOptions::default()).unwrap();
         assert!(matches!(applied.kind, ReductionKind::Applied { symmetry: Some(ref a), .. } if a.group == "Permutations(Proc)"));
         assert!(reduced.has_certified_temporal_symmetry());
-        assert!(reduced.projection_certificate().unwrap().contains("GeneratedTemporalSymmetry"));
+        assert!(reduced.projection_certificate().unwrap().contains("GeneratedMessageCountTemporalSymmetry"));
         let (red_viol, red_distinct) = run_with_liveness(&reduced);
         assert!(!red_viol);
-        assert!(red_distinct < plain_distinct, "expected temporal state reduction: {red_distinct} < {plain_distinct}");
+        assert!(red_distinct < sym_distinct, "expected composed temporal reduction: {red_distinct} < {sym_distinct} < {plain_distinct}");
 
         // Violated liveness property (`BadLive` fails when processes propose v1 and v2 -> enter CALL).
         let bad_cfg =

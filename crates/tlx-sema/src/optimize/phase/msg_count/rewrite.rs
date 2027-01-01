@@ -9,7 +9,9 @@ use tlx_front::ast::QuantKind;
 
 use crate::{builtins::Builtin as B, hir::*};
 
-use super::super::{const_eval::is_pure_state_builtin, domain::Domains, temporal_util::push_prime_to_vars, unwrap_tlc_eval, variable};
+use super::super::{
+    const_eval::is_pure_state_builtin, domain::Domains, mentions_local, temporal_util::push_prime_to_vars, unwrap_tlc_eval, variable,
+};
 use super::analyze::is_empty_set_expr;
 use super::observe::MAX_OBS_DEPTH;
 use super::shape::{match_buf_set_ref, match_elem_field_access, BufSetRef};
@@ -51,9 +53,38 @@ pub(in crate::optimize::phase) fn rewrite_to_count_expr(
     post_count: &Expr,
     fresh: &mut u32,
 ) -> Option<Expr> {
+    rewrite_tag_pred_to_count_expr(plan, domains, expr, None, pre_count, post_count, fresh)
+}
+
+/// Rewrite a verified tag-filter predicate that may project tag fields from an
+/// optional consumed element binder `(elem_lid, tag_locals)` into an equivalent
+/// count-map expression, sharing the same field substitution, binder shadowing,
+/// and depth limit as [`rewrite_to_count_expr`]. Fails closed if `elem_lid`
+/// survives substitution.
+pub(in crate::optimize::phase) fn rewrite_tag_pred_to_count_expr(
+    plan: &MsgCountPlan,
+    domains: Option<&Domains>,
+    expr: &Expr,
+    elem_binding: Option<(LocalId, &[LocalId])>,
+    pre_count: &Expr,
+    post_count: &Expr,
+    fresh: &mut u32,
+) -> Option<Expr> {
+    let mut env: BTreeMap<LocalId, TagLocalSubst> = BTreeMap::new();
+    if let Some((lid, tag_locals)) = elem_binding {
+        if tag_locals.len() != plan.tag_indices.len() {
+            return None;
+        }
+        env = bind_tag_subst(plan, &env, &BoundVars::Many(vec![lid]), tag_locals)?;
+    }
     let mut ctx = RewriteCtx { plan, domains, pre_count, post_count, fresh };
-    let env: BTreeMap<LocalId, TagLocalSubst> = BTreeMap::new();
-    rewrite_rec(&mut ctx, expr, &env, 0)
+    let res = rewrite_rec(&mut ctx, expr, &env, 0)?;
+    if let Some((lid, _)) = elem_binding {
+        if mentions_local(&res, lid) {
+            return None;
+        }
+    }
+    Some(res)
 }
 
 fn rewrite_rec(ctx: &mut RewriteCtx<'_>, expr: &Expr, env: &BTreeMap<LocalId, TagLocalSubst>, depth: usize) -> Option<Expr> {
@@ -96,6 +127,10 @@ fn rewrite_rec(ctx: &mut RewriteCtx<'_>, expr: &Expr, env: &BTreeMap<LocalId, Ta
             }
             let pushed = push_prime_to_vars(&args[0])?;
             rewrite_rec(ctx, &pushed, env, next)
+        }
+        ExprKind::Builtin { op: B::Unchanged, args } if args.len() == 1 => {
+            let inner = rewrite_rec(ctx, &args[0], env, next)?;
+            Some(Expr::new(ExprKind::Builtin { op: B::Unchanged, args: vec![inner] }, span))
         }
         ExprKind::Builtin { op, args } if is_pure_state_builtin(*op) => {
             Some(Expr::new(ExprKind::Builtin { op: *op, args: rewrite_list(ctx, args, env, next)? }, span))
