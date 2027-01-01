@@ -420,34 +420,8 @@ fn enumerate_impl(s: &Value, bounded: bool) -> Result<Vec<Value>> {
 /// element is reached). Used where `x \in S` enumerates the values of a
 /// variable (Init), `isEmpty()`, and `\subseteq`.
 pub fn for_each_enumerated(s: &Value, f: &mut dyn FnMut(Value) -> Result<bool>) -> Result<bool> {
-    let fueled = crate::fuel::is_active();
-    match s {
-        Value::Set(elems) => {
-            for e in elems.iter() {
-                if fueled {
-                    crate::fuel::tick()?;
-                }
-                if !f(e.clone())? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        Value::Interval(lo, hi) => {
-            let n = interval_len(*lo, *hi)?;
-            for i in 0..n as i64 {
-                if fueled {
-                    crate::fuel::tick()?;
-                }
-                if !f(Value::Int(lo + i))? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        Value::LazySet(_) => prepare_enumerated(s)?.for_each(f),
-        _ => err(format!("Attempted to enumerate a non-set value:\n{s}")),
-    }
+    let Value::LazySet(_) = s else { return for_each_element(s, f) };
+    prepare_enumerated(s)?.for_each(f)
 }
 
 /// What `for_each_enumerated_seqs` visits.
@@ -854,10 +828,180 @@ pub fn over_set_bound(s: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::for_each_element;
+    use super::{for_each_element, for_each_enumerated};
     use crate::lazy::LazySet;
     use crate::value::Value;
+    use crate::{fuel, Result};
     use std::sync::Arc;
+
+    type EagerEntry = fn(&Value, &mut dyn FnMut(Value) -> Result<bool>) -> Result<bool>;
+
+    const EAGER_ENTRIES: [(&str, EagerEntry); 2] = [("for_each_element", for_each_element), ("for_each_enumerated", for_each_enumerated)];
+
+    fn int_set(xs: &[i64]) -> Value {
+        Value::Set(xs.iter().copied().map(Value::Int).collect::<Vec<_>>().into())
+    }
+
+    #[test]
+    fn eager_entry_points_visit_sets_and_intervals_in_order() {
+        let cases: Vec<(&str, Value, Vec<Value>)> = vec![
+            ("empty set", Value::empty_set(), vec![]),
+            ("explicit set", int_set(&[-2, 0, 3]), vec![Value::Int(-2), Value::Int(0), Value::Int(3)]),
+            ("negative interval", Value::Interval(-4, -2), vec![Value::Int(-4), Value::Int(-3), Value::Int(-2)]),
+            ("zero interval", Value::Interval(0, 0), vec![Value::Int(0)]),
+            ("non-one-based interval", Value::Interval(-1, 2), (-1..=2).map(Value::Int).collect()),
+            ("empty interval", Value::Interval(5, 4), vec![]),
+            ("descending empty negative interval", Value::Interval(-2, -4), vec![]),
+            ("upper-endpoint interval", Value::Interval(i64::MAX - 1, i64::MAX), vec![Value::Int(i64::MAX - 1), Value::Int(i64::MAX)]),
+        ];
+        for (name, value, expected) in &cases {
+            for (entry_name, entry) in EAGER_ENTRIES {
+                let mut seen = Vec::new();
+                let done = entry(value, &mut |e| {
+                    seen.push(e);
+                    Ok(true)
+                })
+                .unwrap_or_else(|e| panic!("{name}/{entry_name}: {e}"));
+                assert!(done, "{name}/{entry_name}: traversal must complete");
+                assert_eq!(&seen, expected, "{name}/{entry_name}");
+            }
+        }
+    }
+
+    #[test]
+    fn eager_entry_points_honor_stop_errors_and_non_set_diagnostics() {
+        for value in [int_set(&[1, 2, 3]), Value::Interval(-2, 1)] {
+            for (entry_name, entry) in EAGER_ENTRIES {
+                let mut seen = Vec::new();
+                let done = entry(&value, &mut |e| {
+                    seen.push(e);
+                    Ok(seen.len() < 2)
+                })
+                .unwrap();
+                assert!(!done, "{entry_name}: stop must report Ok(false)");
+                assert_eq!(seen.len(), 2, "{entry_name}: stop must end after the second element");
+
+                let mut calls = 0;
+                let err = entry(&value, &mut |_| {
+                    calls += 1;
+                    if calls == 1 {
+                        Ok(true)
+                    } else {
+                        Err(crate::ValueError::new("first callback error"))
+                    }
+                })
+                .unwrap_err();
+                assert_eq!(err.to_string(), "first callback error", "{entry_name}");
+                assert_eq!(calls, 2, "{entry_name}: error must stop before later callbacks");
+            }
+        }
+
+        for empty in [Value::empty_set(), Value::Interval(3, 2)] {
+            for (entry_name, entry) in EAGER_ENTRIES {
+                let mut calls = 0;
+                assert!(
+                    entry(&empty, &mut |_| {
+                        calls += 1;
+                        Ok(true)
+                    })
+                    .unwrap(),
+                    "{entry_name}: empty input completes"
+                );
+                assert_eq!(calls, 0, "{entry_name}: empty input calls no callback");
+            }
+        }
+
+        for non_set in [Value::Int(7), Value::Bool(true)] {
+            for (entry_name, entry) in EAGER_ENTRIES {
+                let mut calls = 0;
+                let err = entry(&non_set, &mut |_| {
+                    calls += 1;
+                    Ok(true)
+                })
+                .unwrap_err();
+                assert_eq!(err.to_string(), format!("Attempted to enumerate a non-set value:\n{non_set}"), "{entry_name}");
+                assert_eq!(calls, 0, "{entry_name}: non-set input calls no callback");
+            }
+        }
+    }
+
+    #[test]
+    fn eager_entry_points_tick_fuel_once_before_each_callback() {
+        for value in [int_set(&[-2, 0, 5]), Value::Interval(-2, 0)] {
+            for (entry_name, entry) in EAGER_ENTRIES {
+                let mut seen = Vec::new();
+                let done = fuel::with_fuel(3, || {
+                    entry(&value, &mut |e| {
+                        seen.push(e);
+                        Ok(true)
+                    })
+                })
+                .unwrap();
+                assert!(done, "{entry_name}: exact fuel must complete");
+                assert_eq!(seen.len(), 3, "{entry_name}: exact fuel must visit every element");
+
+                let mut seen = Vec::new();
+                let err = fuel::with_fuel(2, || {
+                    entry(&value, &mut |e| {
+                        seen.push(e);
+                        Ok(true)
+                    })
+                })
+                .unwrap_err();
+                assert_eq!(err.to_string(), fuel::FUEL_EXHAUSTED_MSG, "{entry_name}");
+                assert_eq!(seen.len(), 2, "{entry_name}: insufficient fuel stops before the third callback");
+
+                let mut seen = Vec::new();
+                let done = fuel::with_fuel(1, || {
+                    entry(&value, &mut |e| {
+                        seen.push(e);
+                        Ok(false)
+                    })
+                })
+                .unwrap();
+                assert!(!done, "{entry_name}: early stop needs one tick only");
+                assert_eq!(seen.len(), 1, "{entry_name}: early stop visits one element");
+
+                let mut seen = Vec::new();
+                let err = fuel::with_fuel(0, || {
+                    entry(&value, &mut |e| {
+                        seen.push(e);
+                        Ok(true)
+                    })
+                })
+                .unwrap_err();
+                assert_eq!(err.to_string(), fuel::FUEL_EXHAUSTED_MSG, "{entry_name}");
+                assert!(seen.is_empty(), "{entry_name}: zero fuel rejects the first callback");
+            }
+        }
+    }
+
+    #[test]
+    fn eager_entry_points_preflight_exact_and_overwide_intervals() {
+        let exact = Value::Interval(1, i64::from(i32::MAX));
+        for (entry_name, entry) in EAGER_ENTRIES {
+            let mut seen = Vec::new();
+            let done = entry(&exact, &mut |e| {
+                seen.push(e);
+                Ok(false)
+            })
+            .unwrap();
+            assert!(!done, "{entry_name}: the largest allowed interval streams without allocating");
+            assert_eq!(seen, vec![Value::Int(1)], "{entry_name}");
+        }
+
+        let overwide = Value::Interval(0, i64::from(i32::MAX));
+        for (entry_name, entry) in EAGER_ENTRIES {
+            let mut calls = 0;
+            let err = entry(&overwide, &mut |_| {
+                calls += 1;
+                Ok(false)
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("maximum representable size"), "{entry_name}: {err}");
+            assert_eq!(calls, 0, "{entry_name}: interval size preflight must reject before callbacks");
+        }
+    }
 
     /// Independent oracle for `SUBSET (0..n)` in TLC's order: build every
     /// subset by extension, then order by size and lexicographically.
