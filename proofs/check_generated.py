@@ -47,6 +47,8 @@ SUPPORTED_NAMESPACES = (
     "GeneratedSequentialProjection",
     "GeneratedSequentialSymmetry",
     "GeneratedMessageCount",
+    "GeneratedMessageCountSymmetry",
+    "GeneratedMessageCountTemporalSymmetry",
     "GeneratedStubbornPor",
 )
 # Representative tracked specifications covering every supported generated
@@ -265,6 +267,10 @@ DEFAULT_CASES = (
     ("GeneratedMessageCount", "check", "proofs/msg_count/BroadcastConstrained.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedMessageCount", "check", "proofs/msg_count/BroadcastLiveness.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedMessageCount", "check", "proofs/msg_count/FlatTupleBuffer.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedMessageCountSymmetry", "check", "proofs/msg_count/BroadcastSafety.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedMessageCountSymmetry", "check", "proofs/msg_count/BroadcastConstrained.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedMessageCountSymmetry", "check", "proofs/msg_count/TupleTwoTags.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedMessageCountTemporalSymmetry", "check", "proofs/msg_count/ConsensusLiveness.tla", None, ("-interp", "-optimize"), (0,)),
     ("GeneratedStubbornPor", "check", "proofs/por/DiskDiamond.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedStubbornPor", "check", "proofs/por/DiskDiamond.tla", None, ("-interp", "-optimize"), (0,)),
     (
@@ -362,6 +368,13 @@ EQUIV_SYMMETRY_MUTATIONS = RAW_RENAME_MUTATIONS + (
     ("| n + 1, acc => evalFixSet step n (Val.cup acc (step acc))", "| n + 1, acc => evalFixSet step n (step acc)", "dropped inflationary union in evalFixSet"),
     ("next a b := ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "next a b := False ∧ ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "discarded quotient successors"),
     ("initial a := ∃ s, m.concrete.initial s ∧ project s = a", "initial a := False ∧ ∃ s, m.concrete.initial s ∧ project s = a", "discarded quotient initialization"),
+)
+
+MSG_COUNT_MUTATIONS = (
+    ("  | .invalid => false\n  | _ => mono", "  | .invalid => false\n  | _ => true", "dropped pool-monotonicity gate in stepOk"),
+    ("| .subsetPool => ∀ i, subset (buf i) pool", "| .subsetPool => True", "dropped subsetPool initial containment"),
+    ("pre ix k < src k ∧\n      post ix = incBucket (pre ix) k ∧", "True ∧\n      post ix = incBucket (pre ix) k ∧", "dropped insertFresh capacity guard in stepBufReducedRel"),
+    ("| .resetIdx .subsetPool => false", "| .resetIdx .subsetPool => true", "accepted subsetPool reset in stepBufPreservesBufEq"),
 )
 
 # Declarative preamble mutation rules keyed by certificate family
@@ -526,11 +539,15 @@ MUTATION_RULES = {
     ),
     "GeneratedSequentialProjection": (),
     "GeneratedSequentialSymmetry": (),
-    "GeneratedMessageCount": (
-        ("  | .invalid => false\n  | _ => mono", "  | .invalid => false\n  | _ => true", "dropped pool-monotonicity gate in stepOk"),
-        ("| .subsetPool => ∀ i, subset (buf i) pool", "| .subsetPool => True", "dropped subsetPool initial containment"),
-        ("pre ix k < src k ∧\n      post ix = incBucket (pre ix) k ∧", "True ∧\n      post ix = incBucket (pre ix) k ∧", "dropped insertFresh capacity guard in stepBufReducedRel"),
-        ("| .resetIdx .subsetPool => false", "| .resetIdx .subsetPool => true", "accepted subsetPool reset in stepBufPreservesBufEq"),
+    "GeneratedMessageCount": MSG_COUNT_MUTATIONS,
+    "GeneratedMessageCountSymmetry": (
+        MSG_COUNT_MUTATIONS + KEY_RENAME_MUTATION + _sim_quotient_mutations("message-count orbit quotient")
+    ),
+    "GeneratedMessageCountTemporalSymmetry": (
+        MSG_COUNT_MUTATIONS
+        + KEY_RENAME_MUTATION
+        + _sim_quotient_mutations("temporal message-count orbit quotient")
+        + TEMPORAL_COMMON_MUTATIONS
     ),
     "GeneratedStubbornPor": (
         ("!(writesPhase a i && writesPhase b i))", "true)", "accepted conflicting phase writers in slotDisjointIndep"),
@@ -986,7 +1003,14 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         or (namespace in {"GeneratedSweepLine", "GeneratedStubbornPor"} and has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedConcrete"))
         or (namespace == "GeneratedConfluenceSymmetry" and has_decl_line(gen_block, "def constrainedBefore := (model sem).constrainedConcrete"))
         or (
-            namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry", "GeneratedMessageCount"}
+            namespace in {
+                "GeneratedDerivedState",
+                "GeneratedSequentialProjection",
+                "GeneratedSequentialSymmetry",
+                "GeneratedMessageCount",
+                "GeneratedMessageCountSymmetry",
+                "GeneratedMessageCountTemporalSymmetry",
+            }
             and re.search(r"(?m)^def constrainedAfter := ", gen_block) is not None
         )
     )
@@ -1011,6 +1035,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         "GeneratedEquivSymmetry",
         "GeneratedErasedEquivSymmetry", "GeneratedFieldSymmetry", "GeneratedThresholdSymmetry",
         "GeneratedTemporalSymmetry", "GeneratedPartialTemporalSymmetry",
+        "GeneratedMessageCountSymmetry", "GeneratedMessageCountTemporalSymmetry",
     }:
         theorems |= {"orbit_key_equivalent"}
     if is_partial:
@@ -1063,6 +1088,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         "GeneratedTemporalSubgroupSymmetry",
         "GeneratedPartialTemporalSymmetry",
         "GeneratedPartialTemporalSubgroupSymmetry",
+        "GeneratedMessageCountTemporalSymmetry",
     }:
         theorems |= {
             "trace_projects",
@@ -1098,6 +1124,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         theorems |= {"field_certificate", "symmetry_certificate"}
     if namespace == "GeneratedThresholdSymmetry":
         theorems |= {"threshold_certificate", "symmetry_certificate"}
+    if namespace in {"GeneratedMessageCountSymmetry", "GeneratedMessageCountTemporalSymmetry"}:
+        theorems |= {"msg_count_certificate", "symmetry_certificate"}
     if namespace in {"GeneratedAge", "GeneratedAgeHistory"} and has_select:
         theorems |= {"select_concrete", "select_reduced"}
     if namespace in {"GeneratedAge", "GeneratedAgeHistory"} and has_bind:
@@ -1116,6 +1144,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
             theorems |= {"field_constrained_certificate", "symmetry_constrained_certificate"}
         if namespace == "GeneratedThresholdSymmetry":
             theorems |= {"threshold_constrained_certificate", "symmetry_constrained_certificate"}
+        if namespace in {"GeneratedMessageCountSymmetry", "GeneratedMessageCountTemporalSymmetry"}:
+            theorems |= {"msg_count_constrained_certificate", "symmetry_constrained_certificate"}
         if namespace == "GeneratedConfluenceSymmetry":
             theorems |= {"symmetry_constrained_certificate"}
         if namespace == "GeneratedSweepLine":
@@ -1276,15 +1306,15 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     if mutated_kinds == 0:
                         raise RuntimeError(f"{path}: expected at least one derived stale-branch mutation")
 
-            if namespace == "GeneratedMessageCount":
+            if namespace in {"GeneratedMessageCount", "GeneratedMessageCountSymmetry", "GeneratedMessageCountTemporalSymmetry"}:
                 # 1. Forge `stepBuf` row 0 to `.invalid` -> breaks `stepValid := by decide`.
                 sb_tbls = list(re.finditer(r"(?m)^def stepBuf\b[\s\S]*?(?=\ndef |\nend |\Z)", gen_block))
                 if len(sb_tbls) != 1:
-                    raise RuntimeError(f"{path}: expected unique def stepBuf in GeneratedMessageCount")
+                    raise RuntimeError(f"{path}: expected unique def stepBuf in {namespace}")
                 sb_tbl = sb_tbls[0][0]
                 sb_row = re.search(r"(?m)^(  \| (\d+) => )(\.(?:frame|insertFresh|insertAny|insertSubset|resetIdx|resetAll)[^\n]*)$", sb_tbl)
                 if sb_row is None:
-                    raise RuntimeError(f"{path}: no active stepBuf row found in GeneratedMessageCount")
+                    raise RuntimeError(f"{path}: no active stepBuf row found in {namespace}")
                 mutated_sb = sb_tbl[:sb_row.start()] + f"{sb_row[1]}.invalid" + sb_tbl[sb_row.end():]
                 new_gen = replace_once_in(gen_block, sb_tbl, mutated_sb, path, "forged invalid stepBuf branch")
                 add_mutation(preamble + ns_open + new_gen + ns_close + suffix, "forged invalid stepBuf branch")
@@ -1294,7 +1324,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     nr_idx = non_reset_all.group(1)
                     pm_tbls = list(re.finditer(r"(?m)^def poolMono\b[\s\S]*?(?=\ndef |\nend |\Z)", gen_block))
                     if len(pm_tbls) != 1:
-                        raise RuntimeError(f"{path}: expected unique def poolMono in GeneratedMessageCount")
+                        raise RuntimeError(f"{path}: expected unique def poolMono in {namespace}")
                     pm_tbl = pm_tbls[0][0]
                     pm_row = re.search(rf"(?m)^(  \| {nr_idx} => )true$", pm_tbl)
                     if pm_row is not None:
@@ -1302,12 +1332,30 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                         new_gen = replace_once_in(gen_block, pm_tbl, mutated_pm, path, "forged non-monotone poolMono on non-resetAll branch")
                         add_mutation(preamble + ns_open + new_gen + ns_close + suffix, "forged non-monotone poolMono on non-resetAll branch")
                 # 3. For temporal certificates with an active bare-buffer subscript, forge a `.resetAll .subsetPool` branch -> satisfies `stepValid` yet breaks `fairBufEqOk`/`actionAtomBufEqOk`.
-                if has_decl_line(gen_block, "def fairSubBuf (k : Fin FairCount) : MessageCountRule.BufSubKind (Fin IdxSize) :=") and (
-                    "=> .whole" in gen_block or "=> .indices [" in gen_block
-                ):
+                has_bare_buf_sub = (
+                    namespace == "GeneratedMessageCount"
+                    and has_decl_line(gen_block, "def fairSubBuf (k : Fin FairCount) : MessageCountRule.BufSubKind (Fin IdxSize) :=")
+                    and ("=> .whole" in gen_block or "=> .indices [" in gen_block)
+                ) or (
+                    namespace == "GeneratedMessageCountTemporalSymmetry"
+                    and (".whole" in gen_block or ".fixedIndices [" in gen_block)
+                )
+                if has_bare_buf_sub:
                     mutated_sb_eq = sb_tbl[:sb_row.start()] + f"{sb_row[1]}.resetAll .subsetPool" + sb_tbl[sb_row.end():]
                     new_gen = replace_once_in(gen_block, sb_tbl, mutated_sb_eq, path, "forged subsetPool reset violating bare-buffer fairness subscript")
                     add_mutation(preamble + ns_open + new_gen + ns_close + suffix, "forged subsetPool reset violating bare-buffer fairness subscript")
+                if namespace in {"GeneratedMessageCountSymmetry", "GeneratedMessageCountTemporalSymmetry"}:
+                    add_gen_decl_mutation(
+                        r"^def intermediate := (.+)$",
+                        lambda m: f"def intermediate := {{ ({m.group(1)}) with next := fun _ _ => False }}",
+                        "disconnected message-count intermediate model",
+                    )
+                    if is_constrained:
+                        add_gen_decl_mutation(
+                            r"^def constrainedIntermediate := (.+)$",
+                            lambda m: f"def constrainedIntermediate := {{ ({m.group(1)}) with constraint := fun _ => True }}",
+                            "disconnected constrained message-count intermediate model",
+                        )
 
             if namespace in {"GeneratedField", "GeneratedFieldSymmetry"}:
                 # A dead-to-live write is the frame obligation's sharpest case:
@@ -1842,7 +1890,14 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     lambda _: "def after := { (model sem).reduced with initial := fun _ => False }",
                     "discarded quotient initialization",
                 )
-            if namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry", "GeneratedMessageCount"}:
+            if namespace in {
+                "GeneratedDerivedState",
+                "GeneratedSequentialProjection",
+                "GeneratedSequentialSymmetry",
+                "GeneratedMessageCount",
+                "GeneratedMessageCountSymmetry",
+                "GeneratedMessageCountTemporalSymmetry",
+            }:
                 if not is_constrained:
                     add_gen_decl_mutation(
                         r"^def after := (.+)$",
@@ -1866,7 +1921,14 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     "changed reduced observation",
                 )
             if is_constrained:
-                if namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry", "GeneratedMessageCount"}:
+                if namespace in {
+                    "GeneratedDerivedState",
+                    "GeneratedSequentialProjection",
+                    "GeneratedSequentialSymmetry",
+                    "GeneratedMessageCount",
+                    "GeneratedMessageCountSymmetry",
+                    "GeneratedMessageCountTemporalSymmetry",
+                }:
                     for field_name, args_sig, label in (
                         ("constraint", "a", "negated reduced state constraint"),
                         ("initSafe", "a", "negated reduced initSafe"),

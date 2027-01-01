@@ -62,6 +62,9 @@ pub(super) struct DecomposedSub {
     /// Pure computed subscript leaves mentioning `buf_var` (e.g. `Cardinality(R[1])`),
     /// each already verified tag-only and `push_prime_to_vars`-clean.
     pub(super) computed_leaves: Vec<Expr>,
+    /// Pure subscript leaves not mentioning `buf_var` (e.g. core variables),
+    /// each verified `push_prime_to_vars`-clean.
+    pub(super) core_leaves: Vec<Expr>,
 }
 
 /// True iff every element of `elem_shape` belongs to `set_expr`, preserving
@@ -436,7 +439,8 @@ pub(super) fn decompose_fair_subscript(ctx: &ObsCtx<'_>, sub: &Expr, observed: &
     let mut whole = false;
     let mut indices: BTreeSet<usize> = BTreeSet::new();
     let mut computed_leaves: Vec<Expr> = Vec::new();
-    decompose_sub_rec(ctx, sub, 0, &mut whole, &mut indices, &mut computed_leaves, observed)?;
+    let mut core_leaves: Vec<Expr> = Vec::new();
+    decompose_sub_rec(ctx, sub, 0, &mut whole, &mut indices, &mut computed_leaves, &mut core_leaves, observed)?;
     let buf_sub = if whole {
         BufSubKind::Whole
     } else if !indices.is_empty() {
@@ -444,9 +448,10 @@ pub(super) fn decompose_fair_subscript(ctx: &ObsCtx<'_>, sub: &Expr, observed: &
     } else {
         BufSubKind::None
     };
-    Some(DecomposedSub { buf_sub, computed_leaves })
+    Some(DecomposedSub { buf_sub, computed_leaves, core_leaves })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decompose_sub_rec(
     ctx: &ObsCtx<'_>,
     e: &Expr,
@@ -454,6 +459,7 @@ fn decompose_sub_rec(
     whole: &mut bool,
     indices: &mut BTreeSet<usize>,
     computed_leaves: &mut Vec<Expr>,
+    core_leaves: &mut Vec<Expr>,
     observed: &mut BTreeSet<usize>,
 ) -> Option<()> {
     if depth > MAX_OBS_DEPTH {
@@ -462,7 +468,7 @@ fn decompose_sub_rec(
     let u = unwrap_tlc_eval(e);
     if let ExprKind::Tuple(es) = &*u.kind {
         for x in es {
-            decompose_sub_rec(ctx, x, depth + 1, whole, indices, computed_leaves, observed)?;
+            decompose_sub_rec(ctx, x, depth + 1, whole, indices, computed_leaves, core_leaves, observed)?;
         }
         return Some(());
     }
@@ -489,6 +495,8 @@ fn decompose_sub_rec(
             return None;
         }
         computed_leaves.push(u.clone());
+    } else {
+        core_leaves.push(u.clone());
     }
     Some(())
 }

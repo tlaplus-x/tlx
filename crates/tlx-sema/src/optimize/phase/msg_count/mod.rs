@@ -20,6 +20,7 @@ mod emit;
 mod observe;
 mod rewrite;
 mod shape;
+pub(in crate::optimize::phase) mod sym;
 #[cfg(test)]
 mod tests;
 
@@ -454,25 +455,43 @@ pub(in crate::optimize::phase) fn build_count_map_layout(
         return ScalarsetLayout::Plain;
     };
     let elem_layout = extract_elem_layout(plan, vls);
+    let tag_layouts: Vec<ScalarsetLayout> = plan
+        .tag_indices
+        .iter()
+        .map(|&ti| {
+            elem_layout
+                .as_ref()
+                .and_then(|el| extract_field_layout(el, &plan.elem_shape.fields[ti].access))
+                .unwrap_or(ScalarsetLayout::Plain)
+        })
+        .collect();
+    let idx_layout = matches!(plan.buf_shape, BufShape::Indexed { .. })
+        .then(|| vls.get(plan.buf_var.idx()).and_then(extract_func_dom_layout).unwrap_or(ScalarsetLayout::Plain));
+    assemble_count_map_layout(program, plan, vls, idx_layout, &tag_layouts)
+}
+
+pub(super) fn assemble_count_map_layout(
+    program: &Program,
+    plan: &MsgCountPlan,
+    var_layouts: &[ScalarsetLayout],
+    idx_layout: Option<ScalarsetLayout>,
+    tag_layouts: &[ScalarsetLayout],
+) -> ScalarsetLayout {
+    debug_assert_eq!(tag_layouts.len(), plan.tag_indices.len());
+    debug_assert_eq!(idx_layout.is_some(), matches!(plan.buf_shape, BufShape::Indexed { .. }));
     let mut count_layout = ScalarsetLayout::Plain;
-    for &ti in plan.tag_indices.iter().rev() {
-        let dom_layout = elem_layout
-            .as_ref()
-            .and_then(|el| extract_field_layout(el, &plan.elem_shape.fields[ti].access))
-            .unwrap_or(ScalarsetLayout::Plain);
-        count_layout = ScalarsetLayout::Func { dom: Box::new(dom_layout), range: Box::new(count_layout) };
+    for dom in tag_layouts.iter().rev() {
+        count_layout = ScalarsetLayout::Func { dom: Box::new(dom.clone()), range: Box::new(count_layout) };
     }
-    if matches!(plan.buf_shape, BufShape::Indexed { .. }) {
-        let idx_layout = vls.get(plan.buf_var.idx()).and_then(extract_func_dom_layout).unwrap_or(ScalarsetLayout::Plain);
-        count_layout = ScalarsetLayout::Func { dom: Box::new(idx_layout), range: Box::new(count_layout) };
+    if let Some(dom) = idx_layout {
+        count_layout = ScalarsetLayout::Func { dom: Box::new(dom), range: Box::new(count_layout) };
     }
     let slots: Vec<ScalarsetLayout> = (0..program.vars.len())
         .map(|i| {
-            let vid = VarId(i as u32);
-            if vid == plan.buf_var {
+            if VarId(i as u32) == plan.buf_var {
                 count_layout.clone()
             } else {
-                vls.get(i).cloned().unwrap_or(ScalarsetLayout::Plain)
+                var_layouts.get(i).cloned().unwrap_or(ScalarsetLayout::Plain)
             }
         })
         .collect();
@@ -594,15 +613,18 @@ fn run_msg_count_pipeline(
         tc.set_allow_unbounded_seq_len(true);
         tc
     });
-    let candidates = analyze::discover_candidates(program, &domains, &init_branches, &step_branches, init.span);
-
     let mut best: Option<(MsgCountPlan, Option<PreparedTemporal>)> = None;
-    for cand in candidates {
-        let Some((plan, prep_temp)) =
-            verify_candidate(program, &domains, totality.as_ref(), cand, &next_norm, norm_spec.as_spec(), norm_temporal.as_ref())
-        else {
-            continue;
-        };
+    for (plan, prep_temp) in find_verified_plans(
+        program,
+        &domains,
+        totality.as_ref(),
+        &init_branches,
+        &step_branches,
+        &next_norm,
+        norm_spec.as_spec(),
+        norm_temporal.as_ref(),
+        init.span,
+    ) {
         let better = match &best {
             None => true,
             Some((prev, _)) => {
@@ -626,6 +648,31 @@ fn run_msg_count_pipeline(
     let certificate = ProofCertificate::new(cert_kind, expand.attach_const_subst(open)?);
     let fields = plan.field_labels(program);
     Some(FieldProjection { ordered: None, view, fields, certificate, mathematical_counter_arithmetic: false, view_layout })
+}
+
+/// Discover and verify every sound `(MsgCountPlan, Option<PreparedTemporal>)`
+/// candidate over normalized `Init`/`Next` branches (`CODE-08`: shared by
+/// standalone `MessageCount` and symmetry-composed `msg_count::sym`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_verified_plans(
+    program: &Program,
+    domains: &Domains,
+    totality: Option<&TotalityChecker<'_>>,
+    init_branches: &[Branch],
+    step_branches: &[Branch],
+    next_norm: &Expr,
+    spec: CheckSpec<'_>,
+    temporal: Option<&super::spec::OwnedTemporalSpec>,
+    span: Span,
+) -> Vec<(MsgCountPlan, Option<PreparedTemporal>)> {
+    let candidates = analyze::discover_candidates(program, domains, init_branches, step_branches, span);
+    let mut verified = Vec::new();
+    for cand in candidates {
+        if let Some(pair) = verify_candidate(program, domains, totality, cand, next_norm, spec, temporal) {
+            verified.push(pair);
+        }
+    }
+    verified
 }
 
 fn verify_candidate(

@@ -142,6 +142,12 @@ pub(crate) fn projection_mechanism(cert_kind: Option<ProofCertKind>, ordered: bo
         Some(ProofCertKind::MessageCount | ProofCertKind::MessageCountTemporal) => {
             "The afterViewHIR expression projects sender-anonymous message buffers to per-tag bucket counts via MessageCountCertificate."
         }
+        Some(ProofCertKind::MessageCountSymmetry) => {
+            "The afterViewHIR expression projects sender-anonymous message buffers to per-tag bucket counts before full-group orbit canonicalization via MessageCountSymCertificate."
+        }
+        Some(ProofCertKind::MessageCountTemporalSymmetry) => {
+            "The afterViewHIR expression projects sender-anonymous message buffers to per-tag bucket counts before temporal full-group orbit canonicalization via MessageCountSymCertificate."
+        }
         Some(
             ProofCertKind::Erasure
             | ProofCertKind::ErasedTemporal

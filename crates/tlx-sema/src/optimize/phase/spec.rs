@@ -240,11 +240,15 @@ pub enum ProofCertKind {
     MessageCount,
     /// Standalone fair temporal Konnov–Widder message-counting projection (`GeneratedMessageCount`).
     MessageCountTemporal,
+    /// Composed Konnov–Widder message-counting projection × equivariant symmetry (`GeneratedMessageCountSymmetry`).
+    MessageCountSymmetry,
+    /// Composed fair temporal Konnov–Widder message-counting projection × equivariant symmetry (`GeneratedMessageCountTemporalSymmetry`).
+    MessageCountTemporalSymmetry,
 }
 
 impl ProofCertKind {
     /// Every variant of [`ProofCertKind`], for exhaustive coverage tests.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 31] = [
         Self::Erasure,
         Self::ErasedTemporal,
         Self::PhaseField,
@@ -274,6 +278,8 @@ impl ProofCertKind {
         Self::SequentialSymmetry,
         Self::MessageCount,
         Self::MessageCountTemporal,
+        Self::MessageCountSymmetry,
+        Self::MessageCountTemporalSymmetry,
     ];
 
     /// Whether this certificate proves liveness soundness on the recorded
@@ -283,6 +289,7 @@ impl ProofCertKind {
             self,
             Self::ErasedTemporal
                 | Self::MessageCountTemporal
+                | Self::MessageCountTemporalSymmetry
                 | Self::TemporalSymmetry
                 | Self::TemporalSubgroupSymmetry
                 | Self::PartialTemporalSymmetry
@@ -329,7 +336,9 @@ impl ProofCertKind {
             | Self::ErasedEquivSymmetry
             | Self::FieldSymmetry
             | Self::ThresholdSymmetry
-            | Self::SequentialSymmetry => true,
+            | Self::SequentialSymmetry
+            | Self::MessageCountSymmetry
+            | Self::MessageCountTemporalSymmetry => true,
         }
     }
 }

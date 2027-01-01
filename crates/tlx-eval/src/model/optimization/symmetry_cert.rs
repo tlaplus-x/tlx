@@ -217,16 +217,27 @@ impl InterpModel {
             }
             let cfg = &self.ip.cfg;
             if !self.live.is_empty() {
-                if self.has_automatic_projection() {
-                    // Composed temporal projection × symmetry dispatches here
-                    // once a temporal projection-symmetry certifier is wired;
-                    // fail closed rather than certifying unprojected
-                    // `TemporalSym` over a projected `VIEW`.
-                    return None;
-                }
                 let reified = self.live.reify_temporal(&self.ip)?;
                 let mut fair_buf = Vec::new();
                 let temporal = reified.as_temporal_spec(&mut fair_buf);
+                if self.has_automatic_projection() {
+                    if !self.has_temporal_state_projection() {
+                        return None;
+                    }
+                    let certified = tlx_sema::optimize::temporal_symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+                        &self.ip.prog,
+                        cfg,
+                        &self.init,
+                        next,
+                        spec,
+                        temporal,
+                        groups,
+                        self.view.as_ref()?,
+                        Some(oracle),
+                    )?;
+                    let layouts = convert_sym_layouts(&certified);
+                    return Some((SymmetryCertificate::new(certified.kind, certified.certificate), layouts));
+                }
                 let certified = tlx_sema::optimize::temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
                     &self.ip.prog,
                     cfg,

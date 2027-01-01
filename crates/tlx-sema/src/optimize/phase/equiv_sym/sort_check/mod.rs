@@ -91,7 +91,7 @@ impl SortTy {
         }
     }
 
-    pub(super) fn is_top(&self) -> bool {
+    pub(in crate::optimize::phase) fn is_top(&self) -> bool {
         matches!(self, Self::Top)
     }
 }
@@ -116,7 +116,7 @@ pub(super) fn sort_non_int_key_fields(group_is_int: &[bool], fs: &[(usize, SortT
     fs.iter().all(|(_, v)| sort_non_int_key(group_is_int, v))
 }
 
-pub(super) fn group_mask_sort(group_is_int: &[bool], mask: GroupMask) -> SortTy {
+pub(in crate::optimize::phase) fn group_mask_sort(group_is_int: &[bool], mask: GroupMask) -> SortTy {
     let gs: Vec<usize> = (0..group_is_int.len()).filter(|&g| (mask & (1u16 << g)) != 0).collect();
     match gs.as_slice() {
         [] => SortTy::Bot,
@@ -131,7 +131,7 @@ pub(super) fn group_mask_sort(group_is_int: &[bool], mask: GroupMask) -> SortTy 
     }
 }
 
-pub(super) fn sort_join(group_is_int: &[bool], a: &SortTy, b: &SortTy) -> SortTy {
+pub(in crate::optimize::phase) fn sort_join(group_is_int: &[bool], a: &SortTy, b: &SortTy) -> SortTy {
     sort_join_aux(group_is_int, a.depth().max(b.depth()) + 2, a, b)
 }
 
@@ -296,7 +296,7 @@ fn sort_join_aux(group_is_int: &[bool], fuel: usize, a: &SortTy, b: &SortTy) -> 
     }
 }
 
-pub(super) fn sort_compatible(group_is_int: &[bool], a: &SortTy, b: &SortTy) -> bool {
+pub(in crate::optimize::phase) fn sort_compatible(group_is_int: &[bool], a: &SortTy, b: &SortTy) -> bool {
     sort_compatible_aux(group_is_int, a.depth().max(b.depth()) + 2, a, b)
 }
 
@@ -640,6 +640,38 @@ pub(in crate::optimize::phase) fn check_form_sort(
     };
     let ctx = eval::SortCheckCtx { ir, group_is_int: &group_is_int, atoms, var_sorts, const_sorts: &const_sorts };
     ctx.check_form_id_with_env(root, env_head_first)
+}
+
+/// Evaluate the `SortTy` of a single `ExprId` under a head-first De Bruijn
+/// local sort environment (exact mirror of Lean 4's `checkExprSortRec`).
+pub(in crate::optimize::phase) fn eval_expr_sort(
+    ir: &RuleIr,
+    groups: &[GroupInfo],
+    atoms: &[AtomKey],
+    var_sorts: &[SortTy],
+    consts: Option<&[ConstVal]>,
+    env_head_first: &[SortTy],
+    root: ExprId,
+) -> Option<SortTy> {
+    let (group_is_int, const_sorts) = build_sort_check_inputs(groups, atoms, consts)?;
+    let ctx = eval::SortCheckCtx { ir, group_is_int: &group_is_int, atoms, var_sorts, const_sorts: &const_sorts };
+    ctx.eval_expr_id_with_env(root, env_head_first)
+}
+
+/// Evaluate the element `SortTy` of a single `SetPredId` under a head-first De
+/// Bruijn local sort environment (exact mirror of Lean 4's `checkSetPredSortRec`).
+pub(in crate::optimize::phase) fn eval_set_pred_sort(
+    ir: &RuleIr,
+    groups: &[GroupInfo],
+    atoms: &[AtomKey],
+    var_sorts: &[SortTy],
+    consts: Option<&[ConstVal]>,
+    env_head_first: &[SortTy],
+    root: SetPredId,
+) -> Option<SortTy> {
+    let (group_is_int, const_sorts) = build_sort_check_inputs(groups, atoms, consts)?;
+    let ctx = eval::SortCheckCtx { ir, group_is_int: &group_is_int, atoms, var_sorts, const_sorts: &const_sorts };
+    ctx.eval_set_pred_id_with_env(root, env_head_first)
 }
 
 /// Validate a single `ExprId` directly on the shared [`RuleIr`] arena under a

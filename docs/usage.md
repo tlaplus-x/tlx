@@ -787,14 +787,15 @@ compound derived coordinates, installed after state-merging projections and `tau
 `unobserved-state-projection` (safety and temporal), merge-witnessed `phase-field-projection`, their
 sequential composition `sequential-state-projection` (applying the same merge-witness gate when
 `phase-field-projection` is the only state-merging stage alongside `derived-state-projection`),
-merge-witnessed standalone `message-count-projection` (safety, constrained safety, and `WF`/`SF`
-fair temporal liveness, without symmetry composition),
+merge-witnessed `message-count-projection` (safety, constrained safety, and `WF`/`SF`
+fair temporal liveness, including composition with automatic or declared `.cfg` symmetry via
+`MessageCountSymCertificate`),
 statically `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`. Each
 composes with automatic symmetry when certified, and otherwise races against automatic symmetry on a
 bounded probe so it never displaces a stronger symmetry group. An active declared `.cfg` `SYMMETRY`
-runs the sequential `DerivedState -> Erasure -> PhaseField` planner or (when sequential projection
-does not apply) `tau-confluence-prioritization` (not `message-count-projection` or
-`threshold-counter-projection`) and composes it with the declared symmetry group when a connected
+runs the sequential `DerivedState -> Erasure -> PhaseField` planner, `message-count-projection`
+(safety and fair temporal liveness), or (when neither applies) `tau-confluence-prioritization`
+(not `threshold-counter-projection`) and composes it with the declared symmetry group when a connected
 symmetry certificate covers the projected `VIEW` or prioritized `SlotModel` (falling back to
 `Erasure`-only or verbatim declared symmetry otherwise). An empty declared `.cfg` `SYMMETRY`
 (evaluating to zero permutations) does not block projections or automatic symmetry, and a
@@ -815,8 +816,9 @@ tlx check Spec.tla -optimize -proofdir proofs/
   elimination (`DerivedStateCertificate.lean`), unobserved-variable erasure (safety and temporal),
   merge-witnessed phase-dependent field masking, sequential multi-stage composition
   (`DerivedState -> Erasure -> PhaseField`, fused into one projected `VIEW` and one composed Lean
-  certificate), merge-witnessed standalone sender-anonymous message-count projection
-  (`MessageCountCertificate.lean`, safety, constrained safety, and `WF`/`SF` fair temporal liveness),
+  certificate), merge-witnessed sender-anonymous message-count projection
+  (`MessageCountCertificate.lean` standalone; `MessageCountSymCertificate.lean` composed with
+  equivariant/temporal symmetry for safety, constrained safety, and `WF`/`SF` fair temporal liveness),
   statically `i32`-bounded threshold-counter saturation, and well-founded
   tau-confluence / right-mover action prioritization (unconstrained and constrained safety,
   supporting 1D/2D/3D slots and `SetUnion` + upward-monotone set guards).
@@ -834,10 +836,11 @@ tlx check Spec.tla -optimize -proofdir proofs/
   same first violation as plain BFS — and completed-search counts over the same underlying graph;
   skipped when `-noproject` is passed). Concrete state values are retained for execution and
   counterexample traces; certified derived-state elimination, unobserved-variable erasure,
-  phase-field masking (individually or sequentially composed), threshold-counter saturation, and
+  phase-field masking (individually or sequentially composed), threshold-counter saturation,
+  message-count projection (safety and fair temporal liveness), and
   tau-confluence action prioritization can compose with equivariant symmetry
   (`ErasedEquivCertificate`, `FieldSymCertificate`, `ThresholdSymCertificate`,
-  `GeneratedSequentialSymmetry`, and `ConfluenceSymCertificate` — including declared `.cfg`
+  `GeneratedSequentialSymmetry`, `MessageCountSymCertificate`, and `ConfluenceSymCertificate` — including declared `.cfg`
   `SYMMETRY` and sort-separated `Int` scalarsets) over one shared source model, `stubborn-por`
   composes orthogonally with certified symmetry and certified state projections, and
   `sweep-line-progress` composes orthogonally with symmetry and `VIEW`-compatible projections.
@@ -849,12 +852,16 @@ tlx check Spec.tla -optimize -proofdir proofs/
   invoking Lean.
 - **Scope and exclusions**: disabled by `-tlc` (regardless of argument order); automatic
   default-mode projections are disabled by `-noproject`; skipped when the configuration uses
-  temporal properties (except standalone memoryless unobserved-variable erasure and
+  temporal properties (except standalone memoryless unobserved-variable erasure and standalone
   sender-anonymous message-count projection, both of which preserve fair temporal liveness and
-  lift concrete lassos in at most 2 cycle traversals), `ALIAS`, `_POSSIBLE`,
+  lift concrete lassos in at most 2 cycle traversals, and message-count projection composed with
+  symmetry via `MessageCountSymCertificate`, which preserves fair temporal liveness and lifts
+  quotient lassos through finite-orbit unrolling up to `MAX_ORBIT_UNROLL = 5,040` — see
+  [reductions.md](reductions.md#25-guarantees)), `ALIAS`, `_POSSIBLE`,
   `POSTCONDITION`, a non-identity declared `VIEW`, or a constraint/action-property shape the
   connected `ConstrainedCertificate` / `ConstrainedConfluenceCert` cannot lower. Under an active
-  declared `.cfg` `SYMMETRY`, sequential projections and `tau-confluence-prioritization` apply when
+  declared `.cfg` `SYMMETRY`, sequential projections, `message-count-projection` (safety and fair
+  temporal liveness), and `tau-confluence-prioritization` apply when
   certified jointly with the declared symmetry (falling back to erasure-only or verbatim declared
   symmetry when certification fails). State `CONSTRAINT`, implied-init `PROPERTY` conjuncts,
   `ACTION_CONSTRAINT` and `[][A]_v` action-property conjuncts are accepted when their checks factor

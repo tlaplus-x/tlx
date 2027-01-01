@@ -242,14 +242,15 @@ that application:
    proves initialization, successor correspondence, observations, counterexample lifting and
    deadlock preservation. Default mode applies the Class-A machine-integer-preserving subset
    (`unobserved-state-projection`, merge-witnessed `phase-field-projection`, merge-witnessed
-   standalone `message-count-projection`, statically
+   `message-count-projection`, statically
    `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`; disabled by
    `-noproject`); `-optimize` adds mathematical-integer threshold saturation and the heavier
    structural projections below:
    - *Message-count projection:* [projects sender-anonymous message buffers](proofs/msg_count/README.md)
      (`SUBSET Elem` or `[Idx -> SUBSET Elem]` bounded inductively by a monotone pool) to per-tag
-     bucket cardinalities (`MessageCountCertificate.lean`) for standalone safety, constrained safety,
-     and `WF`/`SF` fair temporal liveness.
+     bucket cardinalities (`MessageCountCertificate.lean` standalone, and
+     `MessageCountSymCertificate.lean` composed with automatic or declared `.cfg` symmetry) for
+     safety, constrained safety, and `WF`/`SF` fair temporal liveness.
    - *Inductively derived state & sequential composition:* [eliminates inductively determined](proofs/derived/README.md)
      compound variables, keyed maps, and fixed-schema record fields (`DerivedStateCertificate.lean`),
      and composes `DerivedState -> Erasure -> PhaseField -> OrbitQuotient` sequentially into one

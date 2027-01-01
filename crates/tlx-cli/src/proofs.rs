@@ -159,6 +159,12 @@ pub(crate) fn coverage_description(kind: Option<ProofCertKind>, has_projected_sy
         Some(ProofCertKind::MessageCountTemporal) => {
             "parametric temporal message-count projection rule-IR certificate; lowering and runtime remain trusted"
         }
+        Some(ProofCertKind::MessageCountSymmetry) => {
+            "parametric message-count/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::MessageCountTemporalSymmetry) => {
+            "parametric temporal message-count/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
+        }
     }
 }
 

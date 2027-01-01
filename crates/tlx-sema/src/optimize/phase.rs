@@ -44,6 +44,7 @@ pub use age::age_projection_with_spec;
 pub use cert::{
     symmetry_certificate_with_typed_groups_and_layout_with_oracle, symmetry_projection_certificate_with_typed_groups,
     symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle,
+    temporal_symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle,
 };
 pub use choose_sym::choose_symmetry_certificate_with_typed_groups;
 pub use compose::{sequential_projection_with_spec_avoiding_keys, SequentialProjectionResult};

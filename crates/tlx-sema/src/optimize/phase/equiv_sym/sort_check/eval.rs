@@ -173,12 +173,28 @@ impl<'a> SortCheckCtx<'a> {
         self.run_step_with_env(Step::Form(root), env_head_first).is_some_and(|vals| vals.is_empty())
     }
 
+    pub(super) fn eval_expr_id_with_env(&self, root: ExprId, env_head_first: &[SortTy]) -> Option<SortTy> {
+        let vals = self.run_step_with_env(Step::Expr(root), env_head_first)?;
+        match vals.as_slice() {
+            [ty] if !ty.is_top() => Some(ty.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn eval_set_pred_id_with_env(&self, root: SetPredId, env_head_first: &[SortTy]) -> Option<SortTy> {
+        let vals = self.run_step_with_env(Step::SetPred(root), env_head_first)?;
+        match vals.as_slice() {
+            [ty] if !ty.is_top() => Some(ty.clone()),
+            _ => None,
+        }
+    }
+
     pub(super) fn check_expr_id_with_env(&self, root: ExprId, env_head_first: &[SortTy]) -> bool {
-        self.run_step_with_env(Step::Expr(root), env_head_first).is_some_and(|vals| matches!(vals.as_slice(), [ty] if !ty.is_top()))
+        self.eval_expr_id_with_env(root, env_head_first).is_some()
     }
 
     pub(super) fn check_set_pred_id_with_env(&self, root: SetPredId, env_head_first: &[SortTy]) -> bool {
-        self.run_step_with_env(Step::SetPred(root), env_head_first).is_some_and(|vals| matches!(vals.as_slice(), [ty] if !ty.is_top()))
+        self.eval_set_pred_id_with_env(root, env_head_first).is_some()
     }
 
     fn atom_pos(&self, id: usize) -> Option<usize> {
