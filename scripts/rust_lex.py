@@ -5,9 +5,9 @@
 preserving offsets and line numbers. They used to carry their own Rust
 tokenizer and attributed-item walkers; one lexical fix then had to be ported
 to the other (docs/development-standards.md CODE-08). This module is the single
-owner of the token boundaries and attributed-item spans: a trivial iterator
-over ``Token(kind, start, end)`` spans that covers every character exactly
-once.
+owner of the token boundaries, delimiter matching, top-level token traversal,
+and attributed-item spans: a trivial iterator over ``Token(kind, start, end)``
+spans that covers every character exactly once.
 
 It is deliberately a leaf: no imports from the other ``scripts/`` modules.
 """
@@ -123,10 +123,16 @@ def tokens(source):
         pos = end
 
 
-def _matching_token(tokens_, index, opening, closing):
+def matching_token(tokens_, index, opening, closing):
+    """Index of the delimiter matching `opening` at `index`, or None.
+
+    Accepts token records whose first two fields are ``(kind, text)``; the
+    attributed-item walker's four-field ``(kind, text, start, end)`` spans and
+    a two-field ``(kind, text)`` view therefore share this matcher.
+    """
     depth = 0
     for pos in range(index, len(tokens_)):
-        kind, text, _, _ = tokens_[pos]
+        kind, text = tokens_[pos][:2]
         if kind != OTHER:
             continue
         if text == opening:
@@ -136,6 +142,31 @@ def _matching_token(tokens_, index, opening, closing):
             if depth == 0:
                 return pos
     return None
+
+
+def top_level_indices(tokens_, start=0, end=None):
+    """Yield indices of top-level tokens in ``[start, end)``.
+
+    Balanced ``()``, ``[]`` and ``{}`` groups are yielded at their opening
+    token and skipped through their matching closer. An unmatched closer is
+    yielded like any other top-level token, leaving termination policy to the
+    caller.
+    """
+    if end is None:
+        end = len(tokens_)
+    closers = {'(': ')', '[': ']', '{': '}'}
+    pos = start
+    while pos < end:
+        kind, text = tokens_[pos][:2]
+        yield pos
+        if kind == OTHER and text in closers:
+            close = matching_token(tokens_, pos, text, closers[text])
+            if close is None or close >= end:
+                pos += 1
+            else:
+                pos = close + 1
+        else:
+            pos += 1
 
 
 def _item_end_index(tokens_, start):
@@ -156,7 +187,7 @@ def _item_end_index(tokens_, start):
             if text == ';':
                 return pos
             if text == '{':
-                close = _matching_token(tokens_, pos, '{', '}')
+                close = matching_token(tokens_, pos, '{', '}')
                 if close is None:
                     return None
                 if (close + 1 < len(tokens_) and tokens_[close + 1][0] == OTHER
@@ -191,7 +222,7 @@ def attributed_items(source):
         while (cursor + 1 < len(toks)
                and toks[cursor][0] == OTHER and toks[cursor][1] == '#'
                and toks[cursor + 1][0] == OTHER and toks[cursor + 1][1] == '['):
-            close = _matching_token(toks, cursor + 1, '[', ']')
+            close = matching_token(toks, cursor + 1, '[', ']')
             if close is None:
                 break
             attributes.append((toks[cursor][2], toks[close][3]))

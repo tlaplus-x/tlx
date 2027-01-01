@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import doccheck
+import reduction_inventory
 
 SCRIPT = Path(__file__).resolve().parent.parent / "doccheck.py"
 KNOWN = "TLX_" + "KNOWN"
@@ -66,6 +68,24 @@ def run_doccheck(files, *args, tracked=None, drop=()):
         calls = root / 'target/test-release/calls.jsonl'
         result.parse_calls = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
         return result
+
+
+def reduction_missing(result):
+    """(configuration-missing, optimizing-docs-missing) rule label sets."""
+    config, docs = set(), set()
+    config_prefix = "docs/configuration.md: missing reduction rule "
+    optimization_prefix = "docs/optimization.md: missing reduction rule "
+    for line in result.stdout.splitlines():
+        if line.startswith(config_prefix):
+            config.add(line[len(config_prefix):])
+        elif line.startswith(optimization_prefix):
+            docs.add(line[len(optimization_prefix):].split(" (not in ", 1)[0])
+    return config, docs
+
+
+def reduction_rule_count(result):
+    match = re.search(r"^reduction inventory: .*\brules=(\d+)\s*$", result.stdout, re.M)
+    return int(match.group(1)) if match else None
 
 
 class DoccheckTest(unittest.TestCase):
@@ -379,6 +399,271 @@ class DoccheckTest(unittest.TestCase):
                 skipped = run_doccheck(partial)
                 self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
                 self.assertNotIn("missing reduction rule", skipped.stdout)
+
+    def test_reduction_inventory_extended_forms_and_boundaries(self):
+        model_path = "crates/tlx-eval/src/model/optimization.rs"
+        compose_path = "crates/tlx-sema/src/optimize/phase/compose/mod.rs"
+        base_model = (
+            "fn install() {\n"
+            "    AppliedReductionStage::with_preserved(\n"
+            "        \"new-preserved-rule\",\n"
+            "        details,\n"
+            "        preserved,\n"
+            "        None,\n"
+            "        certificate,\n"
+            "    );\n"
+            "}\n"
+        )
+        base_compose = (
+            "impl SequentialProjectionResult {\n"
+            "    pub fn rule_name(&self) -> &'static str {\n"
+            "        if self.has_derived {\n"
+            "            \"new-composed-rule\"\n"
+            "        } else {\n"
+            "            \"sequential-state-projection\"\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+        expected = {"new-preserved-rule", "new-composed-rule", "sequential-state-projection"}
+        variants = {
+            "line breaks": (
+                "fn install() { AppliedReductionStage\n    ::\n    with_preserved\n    (\n        "
+                "\"new-preserved-rule\", details, preserved, None, certificate); }\n",
+                "impl\nSequentialProjectionResult\n{\n    pub fn\nrule_name(&self) -> &'static str\n    {\n"
+                "        if self.has_derived { \"new-composed-rule\" } else { \"sequential-state-projection\" }\n"
+                "    }\n}\n",
+                "",
+            ),
+            "unrelated methods": (
+                base_model,
+                base_compose.replace(
+                    "    }\n}\n",
+                    "    }\n"
+                    "    pub fn other(&self) -> &'static str { \"unrelated-method-rule\" }\n"
+                    "}\n"
+                    "impl OtherSequentialProjectionResult {\n"
+                    "    pub fn rule_name(&self) -> &'static str { \"other-impl-rule\" }\n"
+                    "}\n"
+                    "impl Other {\n"
+                    "    pub fn rule_name(&self) -> &'static str { \"other-producer-rule\" }\n"
+                    "}\n",
+                ),
+                "",
+            ),
+            "string literal decoys": (
+                base_model + 'const DECOY: &str = r#"fn x() { AppliedReductionStage::with_preserved("string-fake-rule", d, p, None, c); let candidates = vec![("string-table-rule", x)]; }"#;\n',
+                base_compose + 'const DECOY: &str = r#"impl SequentialProjectionResult { pub fn rule_name(&self) -> &\'static str { "string-composed-rule" } }"#;\n',
+                "",
+            ),
+            "comments": (
+                base_model + '// AppliedReductionStage::with_preserved("comment-rule", d, p, None, c)\n'
+                '/* impl SequentialProjectionResult { pub fn rule_name() -> &\'static str { "comment-composed-rule" } } */\n',
+                base_compose + '// "comment-composed-rule"\n/* "comment-composed-rule" */\n',
+                "",
+            ),
+            "cfg tests": (
+                base_model + '#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\n'
+                '    fn helper() { AppliedReductionStage::with_preserved("cfg-test-preserved-rule", d, p, None, c); }\n}\n',
+                base_compose + '#[cfg(test)]\nmod tests {\n'
+                '    impl SequentialProjectionResult { pub fn rule_name(&self) -> &\'static str { "cfg-test-composed-rule" } }\n}\n',
+                "",
+            ),
+            "local initializer control": (
+                base_model,
+                "impl SequentialProjectionResult {\n"
+                "    pub fn rule_name(&self) -> &'static str {\n"
+                "        let _context = if self.has_field { \"with-field\" } else { \"no-field\" };\n"
+                "        let _other = match self.has_field { true => \"with-match\", false => \"no-match\" };\n"
+                "        if self.has_derived { \"new-composed-rule\" } else { \"sequential-state-projection\" }\n"
+                "    }\n"
+                "}\n",
+                "",
+            ),
+            "longer hyphenated anchors": (
+                base_model,
+                base_compose,
+                "`new-preserved-rule-longer` `new-composed-rule-longer` `sequential-state-projection-longer`\n",
+            ),
+        }
+        for name, (model, compose, extra_docs) in variants.items():
+            with self.subTest(variant=name, step="missing"):
+                files = {
+                    model_path: model,
+                    compose_path: compose,
+                    "docs/configuration.md": "# Configuration\n" + extra_docs,
+                    "docs/optimization.md": "# Optimization\n" + extra_docs,
+                    "docs/reductions.md": "# Reductions\n" + extra_docs,
+                }
+                result = run_doccheck(files)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                config_missing, docs_missing = reduction_missing(result)
+                self.assertEqual(config_missing, expected)
+                self.assertEqual(docs_missing, expected)
+                self.assertEqual(reduction_rule_count(result), len(expected))
+
+            with self.subTest(variant=name, step="partial repair"):
+                files["docs/configuration.md"] = "# Configuration\n" + extra_docs + "new-preserved-rule\n"
+                files["docs/optimization.md"] = "# Optimization\n" + extra_docs + "new-composed-rule\n"
+                result = run_doccheck(files)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                config_missing, docs_missing = reduction_missing(result)
+                self.assertEqual(config_missing, expected - {"new-preserved-rule"})
+                self.assertEqual(docs_missing, expected - {"new-composed-rule"})
+                self.assertEqual(reduction_rule_count(result), len(expected))
+
+            with self.subTest(variant=name, step="full repair"):
+                files["docs/configuration.md"] = "# Configuration\n" + extra_docs + "new-preserved-rule new-composed-rule sequential-state-projection\n"
+                files["docs/reductions.md"] = "# Reductions\n" + extra_docs + "new-preserved-rule sequential-state-projection\n"
+                result = run_doccheck(files)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(reduction_missing(result), (set(), set()))
+                self.assertEqual(reduction_rule_count(result), len(expected))
+
+    def test_reduction_inventory_collects_comma_terminated_match_returns(self):
+        compose_path = "crates/tlx-sema/src/optimize/phase/compose/mod.rs"
+        compose = (
+            "impl SequentialProjectionResult {\n"
+            "    pub fn rule_name(&self) -> &'static str {\n"
+            "        let count = usize::from(self.has_derived) + usize::from(self.has_erasure);\n"
+            "        match (count, self.has_derived, self.has_erasure) {\n"
+            "            (2, _, _) => {\n"
+            "                \"match-combined-rule\"\n"
+            "            },\n"
+            "            (_, true, _) => \"match-derived-rule\",\n"
+            "            (_, _, true) => \"match-erasure-rule\",\n"
+            "            _ => \"match-field-rule\",\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+        expected = {
+            "match-combined-rule",
+            "match-derived-rule",
+            "match-erasure-rule",
+            "match-field-rule",
+        }
+        base = {
+            compose_path: compose,
+            "docs/configuration.md": "# Configuration\n",
+            "docs/optimization.md": "# Optimization\n",
+            "docs/reductions.md": "# Reductions\n",
+        }
+
+        missing = run_doccheck(base)
+        self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+        config_missing, docs_missing = reduction_missing(missing)
+        self.assertEqual(config_missing, expected)
+        self.assertEqual(docs_missing, expected)
+        self.assertEqual(reduction_rule_count(missing), len(expected))
+
+        partial = dict(base)
+        partial["docs/configuration.md"] = "# Configuration\n" + "match-combined-rule match-derived-rule\n"
+        partial["docs/optimization.md"] = "# Optimization\n" + "match-erasure-rule\n"
+        partial["docs/reductions.md"] = "# Reductions\n" + "match-field-rule\n"
+        result = run_doccheck(partial)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        config_missing, docs_missing = reduction_missing(result)
+        self.assertEqual(config_missing, {"match-erasure-rule", "match-field-rule"})
+        self.assertEqual(docs_missing, {"match-combined-rule", "match-derived-rule"})
+        self.assertEqual(reduction_rule_count(result), len(expected))
+
+        one_missing = dict(base)
+        one_missing["docs/configuration.md"] = "# Configuration\n" + "match-combined-rule match-derived-rule match-erasure-rule\n"
+        one_missing["docs/optimization.md"] = "# Optimization\n" + "match-combined-rule match-derived-rule match-erasure-rule match-field-rule\n"
+        result = run_doccheck(one_missing)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        config_missing, docs_missing = reduction_missing(result)
+        self.assertEqual(config_missing, {"match-field-rule"})
+        self.assertEqual(docs_missing, set())
+        self.assertEqual(reduction_rule_count(result), len(expected))
+
+        repaired = dict(one_missing)
+        repaired["docs/configuration.md"] = "# Configuration\n" + " ".join(sorted(expected)) + "\n"
+        result = run_doccheck(repaired)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(reduction_missing(result), (set(), set()))
+        self.assertEqual(reduction_rule_count(result), len(expected))
+
+    def test_reduction_inventory_collects_tail_after_semicolon_free_guard(self):
+        compose_path = "crates/tlx-sema/src/optimize/phase/compose/mod.rs"
+        compose = (
+            "impl SequentialProjectionResult {\n"
+            "    pub fn rule_name(&self) -> &'static str {\n"
+            "        let count = usize::from(self.has_derived) + usize::from(self.has_erasure) + usize::from(self.has_field);\n"
+            "        if count < 2 {\n"
+            "            if self.has_derived { return \"derived-state-projection\"; }\n"
+            "            if self.has_erasure { return \"unobserved-state-projection\"; }\n"
+            "            return \"phase-field-projection\";\n"
+            "        }\n"
+            "        \"sequential-state-projection\"\n"
+            "    }\n"
+            "}\n"
+        )
+        expected = {
+            "derived-state-projection",
+            "unobserved-state-projection",
+            "phase-field-projection",
+            "sequential-state-projection",
+        }
+        base = {
+            compose_path: compose,
+            "docs/configuration.md": "# Configuration\n",
+            "docs/optimization.md": "# Optimization\n",
+            "docs/reductions.md": "# Reductions\n",
+        }
+
+        missing = run_doccheck(base)
+        self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+        config_missing, docs_missing = reduction_missing(missing)
+        self.assertEqual(config_missing, expected)
+        self.assertEqual(docs_missing, expected)
+        self.assertEqual(reduction_rule_count(missing), len(expected))
+
+        partial = dict(base)
+        partial["docs/configuration.md"] = "# Configuration\n" + " ".join(sorted(expected - {"sequential-state-projection"})) + "\n"
+        partial["docs/optimization.md"] = "# Optimization\n" + " ".join(sorted(expected - {"sequential-state-projection"})) + "\n"
+        result = run_doccheck(partial)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        config_missing, docs_missing = reduction_missing(result)
+        self.assertEqual(config_missing, {"sequential-state-projection"})
+        self.assertEqual(docs_missing, {"sequential-state-projection"})
+        self.assertEqual(reduction_rule_count(result), len(expected))
+
+        repaired = dict(partial)
+        repaired["docs/configuration.md"] = "# Configuration\n" + " ".join(sorted(expected)) + "\n"
+        repaired["docs/optimization.md"] = "# Optimization\n" + " ".join(sorted(expected)) + "\n"
+        result = run_doccheck(repaired)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(reduction_missing(result), (set(), set()))
+        self.assertEqual(reduction_rule_count(result), len(expected))
+
+    def test_reduction_inventory_collects_current_production_producers(self):
+        root = Path(__file__).resolve().parents[2]
+        model_text = (root / "crates/tlx-eval/src/model/optimization.rs").read_text()
+        compose_text = (root / "crates/tlx-sema/src/optimize/phase/compose/mod.rs").read_text()
+        files = {
+            "crates/tlx-eval/src/model/optimization.rs": model_text,
+            "crates/tlx-sema/src/optimize/phase/compose/mod.rs": compose_text,
+            "docs/configuration.md": "# Configuration\n",
+            "docs/optimization.md": "# Optimization\n",
+            "docs/reductions.md": "# Reductions\n",
+        }
+        result = run_doccheck(files)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        config_missing, docs_missing = reduction_missing(result)
+        expected = (reduction_inventory.extract_rules(model_text)
+                    | reduction_inventory.extract_composed_rules(compose_text))
+        self.assertTrue({
+            "keyed-symmetry",
+            "sequential-state-projection",
+            "derived-state-projection",
+            "unobserved-state-projection",
+            "phase-field-projection",
+        } <= expected)
+        self.assertEqual(config_missing, expected)
+        self.assertEqual(docs_missing, expected)
+        self.assertEqual(reduction_rule_count(result), len(expected))
 
     def test_check_library_does_not_change_cwd(self):
         original = os.getcwd()
