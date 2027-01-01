@@ -384,7 +384,10 @@ colored constant hypergraph, `autosym` first tries the bounded `SubgroupSymCerti
 (`SUBGROUP_MAX_ORDER = 720`, `SUBGROUP_MAX_UNIVERSE = 24`); otherwise it screens candidate sets and
 `phase::symmetry_certificate_with_typed_groups` attempts the unified equivariant emitter
 (`EquivSymCertificate.lean`), falling back to `ChooseSymCertificate.lean` /
-`KeyedChooseEquivCertificate.lean` when `CHOOSE` is used. See [proofs/symmetry/README.md](../proofs/symmetry/README.md) for
+`KeyedChooseEquivCertificate.lean` when `CHOOSE` is used. The internal proof-stage rule name for a
+standalone symmetry stage is `keyed-symmetry` (recorded in generated Lean and any non-zero
+`<idx>_<rule>.lean` stage filename), while the `Optimizations:` banner and `-stats json`
+`optimizations` entries report the stage name as `symmetry`. See [proofs/symmetry/README.md](../proofs/symmetry/README.md) for
 reproduction commands.
 
 ### Scope

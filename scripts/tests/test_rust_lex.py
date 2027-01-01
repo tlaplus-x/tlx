@@ -48,6 +48,19 @@ class TokensTest(unittest.TestCase):
         self.assertIn('unsafe', idents)
         self.assertEqual(unsafe_lines(source), [3])
 
+    def test_matching_token_and_top_level_indices_skip_balanced_groups(self):
+        source = '(a [ b ]) c { d } ; )'
+        tokens = [(token.kind, source[token.start:token.end])
+                  for token in rust_lex.tokens(source)
+                  if not (token.kind == rust_lex.OTHER and source[token.start:token.end].isspace())]
+        top = list(rust_lex.top_level_indices(tokens))
+        self.assertEqual([tokens[index][1] for index in top], ['(', 'c', '{', ';', ')'])
+        self.assertEqual(rust_lex.matching_token(tokens, 0, '(', ')'), 5)
+        self.assertEqual(rust_lex.matching_token(tokens, 7, '{', '}'), 9)
+        spans = [(kind, text, index, index) for index, (kind, text) in enumerate(tokens)]
+        self.assertEqual(rust_lex.matching_token(spans, 0, '(', ')'), 5)
+        self.assertEqual(list(rust_lex.top_level_indices(spans)), top)
+
     def test_line_comment_stops_before_newline(self):
         source = '// unsafe\nunsafe {}'
         spans = list(rust_lex.tokens(source))
