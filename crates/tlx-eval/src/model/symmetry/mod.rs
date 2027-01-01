@@ -12,6 +12,8 @@ mod bag_cache;
 mod cmp;
 mod explicit;
 mod factor;
+#[cfg(test)]
+mod install_tests;
 mod refine;
 mod semi;
 #[cfg(test)]
@@ -22,13 +24,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use tlx_base::partition::{Partition, INLINE_KEYS};
+use tlx_runtime::Model as _;
 use tlx_value::order::try_total_cmp;
 pub(super) use tlx_value::symmetry_group::{close_under_composition_bounded, closure, compose, ExplicitGroupSpec, Perm};
 #[cfg(test)]
 use tlx_value::Sym;
 use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
-use crate::error::EResult;
+use crate::error::{EResult, EvalError};
 
 use bag_cache::BagCache;
 #[cfg(test)]
@@ -218,7 +221,7 @@ impl Group {
 
     /// Build a group from disjoint full symmetric-group factors, for a
     /// certified reduction that enlarges a declared `SYMMETRY`.
-    pub(in crate::model) fn from_factor_sets(factors: Vec<Vec<SymAtom>>) -> EResult<Group> {
+    fn from_factor_sets(factors: Vec<Vec<SymAtom>>) -> EResult<Group> {
         Self::from_factors_with_fallback(factors, FallbackOrder::DisjointFull)
     }
 
@@ -239,7 +242,7 @@ impl Group {
     /// products and semi-factorized `H x prod_g Sym(K_g)` direct products
     /// without running full group closure, falling back to explicit closure for
     /// arbitrary subgroups.
-    pub(super) fn from_generators(gens: Vec<Perm>) -> EResult<Group> {
+    fn from_generators(gens: Vec<Perm>) -> EResult<Group> {
         if gens.iter().all(HashMap::is_empty) {
             return Ok(Group::default());
         }
@@ -288,7 +291,7 @@ impl Group {
         close_under_composition_bounded(gens, DEFAULT_ORBIT_MAX_EXPLICIT_ORDER - 1).is_some_and(|perms| !perms.is_empty())
     }
 
-    pub(super) fn set_layouts(&mut self, spec: SymLayoutSpec) {
+    fn set_layouts(&mut self, spec: SymLayoutSpec) {
         self.var_layouts = spec
             .var_layouts
             .filter(|ls| ls.iter().any(ScalarsetLayout::has_int_key))
@@ -300,7 +303,7 @@ impl Group {
         self.var_layouts.as_deref()
     }
 
-    pub(super) fn var_layouts_arc(&self) -> Option<Arc<[ScalarsetLayout]>> {
+    fn var_layouts_arc(&self) -> Option<Arc<[ScalarsetLayout]>> {
         self.var_layouts.clone()
     }
 
@@ -308,7 +311,7 @@ impl Group {
         self.view_layout.as_deref()
     }
 
-    pub(super) fn view_layout_arc(&self) -> Option<Arc<ScalarsetLayout>> {
+    fn view_layout_arc(&self) -> Option<Arc<ScalarsetLayout>> {
         self.view_layout.clone()
     }
 
@@ -784,12 +787,185 @@ impl Group {
     }
 }
 
+/// A symmetry applied by tlx on its own, and how often it is checked.
+pub(super) struct Claim {
+    /// The unreduced model (with `tau_action_count = 0` so full `Next` is checked).
+    plain: super::InterpModel,
+    /// Number of leading prioritized tau actions (`0..tau_count`) whose union
+    /// `tauAll` must be closed under every symmetry generator.
+    tau_count: usize,
+    /// Generators of the group.
+    pub(in crate::model) gens: Vec<Perm>,
+    /// Position-directed layouts when `Int` scalarsets are active.
+    var_layouts: Option<Arc<[ScalarsetLayout]>>,
+    /// Optional explicit transformed `VIEW` layout when a projection rewrites `VIEW`.
+    view_layout: Option<Arc<ScalarsetLayout>>,
+    /// One expanded state in `every` is checked.
+    every: u64,
+    seen: std::sync::atomic::AtomicU64,
+}
+
+impl Claim {
+    fn layouts_ref(&self) -> SymLayoutRef<'_> {
+        SymLayoutRef { var_layouts: self.var_layouts.as_deref(), view_layout: self.view_layout.as_deref() }
+    }
+}
+
 impl super::InterpModel {
     /// Validated explicit permutation-group descriptor when this model's
     /// symmetry group is stored explicitly (neither factorized nor
     /// semi-factorized).
     pub fn explicit_symmetry_spec(&self) -> Option<&ExplicitGroupSpec> {
         self.group.explicit_spec()
+    }
+
+    /// Snapshot the unreduced model and claim metadata when `TLX_SYMMETRY_PARANOID=N`
+    /// (`N > 0`) is enabled; must be called before publishing the new `self.group`.
+    fn symmetry_claim(&self, group: &Group, gens: Vec<Perm>, tau_count: usize, env: tlx_base::knobs::Env<'_>) -> Option<Arc<Claim>> {
+        let every = env.opt_num("TLX_SYMMETRY_PARANOID").ok().flatten().filter(|n| *n > 0)?;
+        let var_layouts = group.var_layouts_arc();
+        let view_layout = group.view_layout_arc();
+        let plain = super::InterpModel { claim: None, tau_action_count: 0, ..self.with_fp_mode(super::FpMode::Plain) };
+        Some(Arc::new(Claim { plain, tau_count, gens, var_layouts, view_layout, every, seen: Default::default() }))
+    }
+
+    fn install_symmetry_group(
+        &mut self,
+        gens: Vec<Perm>,
+        layouts: SymLayoutSpec,
+        env: tlx_base::knobs::Env<'_>,
+        build_group: impl FnOnce(&[Perm]) -> EResult<Group>,
+        after_group: impl FnOnce(&mut Self),
+    ) -> EResult<()> {
+        // Under symmetry, split action masks and `next_steps` shortcuts are
+        // unsound because distinct concrete actions can reach the same orbit;
+        // clear them before creating the unreduced `Claim::plain` copy too.
+        self.live.action_masks = None;
+        self.live.next_steps.clear();
+        let mut group = build_group(&gens)?;
+        group.set_layouts(layouts);
+        let claim = self.symmetry_claim(&group, gens, self.tau_action_count, env);
+        self.group = group;
+        after_group(self);
+        self.claim = claim;
+        self.fp_mode = super::FpMode::Reduced;
+        Ok(())
+    }
+
+    /// Reduce the search by the group the permutations `gens` generate, as
+    /// by a declared SYMMETRY (the representative of each orbit is chosen
+    /// in the same way). For a symmetry tlx applies without a declaration
+    /// (`autosym`); the model must not have a declared SYMMETRY. Under
+    /// `TLX_SYMMETRY_PARANOID=N` one expanded state in N is checked against
+    /// it (`check_symmetry_claim`).
+    pub fn apply_symmetry(&mut self, gens: Vec<Perm>) -> EResult<()> {
+        self.apply_symmetry_with_spec(gens, SymLayoutSpec::default())
+    }
+
+    /// Like [`Self::apply_symmetry`], installing certified per-variable
+    /// `ScalarsetLayout`s when sort-separated `Int` scalarsets are active.
+    pub fn apply_symmetry_with_layout(&mut self, gens: Vec<Perm>, layouts: Option<Vec<ScalarsetLayout>>) -> EResult<()> {
+        self.apply_symmetry_with_spec(gens, SymLayoutSpec::from_var_layouts(layouts))
+    }
+
+    /// Like [`Self::apply_symmetry`], installing both optional per-variable
+    /// layouts and an optional explicit transformed `VIEW` layout.
+    pub fn apply_symmetry_with_spec(&mut self, gens: Vec<Perm>, layouts: SymLayoutSpec) -> EResult<()> {
+        assert!(self.group.is_empty(), "apply_symmetry with a declared SYMMETRY");
+        self.install_symmetry_group(
+            gens,
+            layouts,
+            tlx_base::knobs::Env::process(),
+            |gens| Group::from_generators(gens.to_vec()),
+            // Any prior projection-only certificate no longer covers the combined
+            // reduction until the caller records the new composed certificate.
+            Self::clear_reduction_pipeline,
+        )
+    }
+
+    /// Install a certified declared `.cfg` `SYMMETRY` (or a certified superset
+    /// of it): the disjoint product of full symmetric groups `factors` (which
+    /// must contain every declared factor) and the connected certificate that
+    /// covers it. `gens` are the generators of the certified product; under
+    /// `TLX_SYMMETRY_PARANOID=N` one expanded state in N is checked against
+    /// them, as in `apply_symmetry`.
+    pub fn install_augmented_symmetry(
+        &mut self,
+        factors: Vec<Vec<SymAtom>>,
+        gens: Vec<Perm>,
+        certificate: super::SymmetryCertificate,
+    ) -> EResult<()> {
+        self.install_augmented_symmetry_with_spec(factors, gens, SymLayoutSpec::default(), certificate)
+    }
+
+    pub fn install_augmented_symmetry_with_spec(
+        &mut self,
+        factors: Vec<Vec<SymAtom>>,
+        gens: Vec<Perm>,
+        layouts: SymLayoutSpec,
+        certificate: super::SymmetryCertificate,
+    ) -> EResult<()> {
+        if self.ip.cfg.symmetry.is_none() {
+            return Err(EvalError::new("install_augmented_symmetry requires a declared SYMMETRY"));
+        }
+        let temporal_proj_blocked = !self.live.is_empty()
+            && self.has_automatic_projection()
+            && (!self.has_temporal_state_projection() || !certificate.kind.is_temporal());
+        if temporal_proj_blocked || (!self.has_automatic_projection() && self.has_non_identity_view()) {
+            return Err(EvalError::new("install_augmented_symmetry cannot be combined with a non-bijective VIEW or liveness projection"));
+        }
+        self.install_symmetry_group(
+            gens,
+            layouts,
+            tlx_base::knobs::Env::process(),
+            |_| Group::from_factor_sets(factors),
+            |model| {
+                if model.has_automatic_projection() {
+                    model.install_view_projection();
+                }
+                model.record_symmetry_certificate(certificate);
+            },
+        )
+    }
+
+    /// Whether the state being expanded is to be checked against the
+    /// symmetry `apply_symmetry` applied (`TLX_SYMMETRY_PARANOID`).
+    #[inline]
+    pub fn symmetry_check_due(&self) -> bool {
+        match &self.claim {
+            None => false,
+            Some(c) => c.seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % c.every == 0,
+        }
+    }
+
+    /// Check that every generator of the applied symmetry maps state `s`
+    /// (its Init membership, invariants, constraints, successors, and the
+    /// action constraints and properties of its edges) to its image. A
+    /// mismatch means the symmetry does not hold: an internal error of tlx
+    /// (exit 101), like a `TLX_PARANOID` mismatch.
+    pub fn check_symmetry_claim(&self, s: &super::State) {
+        let Some(c) = &self.claim else { return };
+        // (An evaluation error is the search's to report.)
+        let mismatch = if self.reduction_pipeline.is_orbit_simulation() {
+            super::symcheck::compare_state_orbit(&c.plain, self, s, &c.gens, usize::MAX)
+        } else {
+            super::symcheck::compare_state(&c.plain, s, &c.gens, c.layouts_ref(), c.tau_count, usize::MAX)
+        };
+        if let Ok(Some((perm, d))) = mismatch {
+            let edge = match &d.edge {
+                Some(super::symcheck::Edge::Images { original, image }) => {
+                    format!("\nsuccessor t:\n{}\np(t):\n{}", c.plain.render(original), c.plain.render(image))
+                }
+                Some(super::symcheck::Edge::ExtraSuccessor(u)) => format!("\nsuccessor of p(s):\n{}", c.plain.render(u)),
+                None => String::new(),
+            };
+            panic!(
+                "TLX_SYMMETRY_PARANOID: the symmetry applied by tlx does not hold: {} under the permutation {perm} at state s\n{}\np(s):\n{}{edge}",
+                d.part,
+                c.plain.render(s),
+                c.plain.render(&d.image)
+            );
+        }
     }
 }
 

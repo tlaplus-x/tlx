@@ -494,7 +494,7 @@ impl InterpModel {
     }
 
     /// Record a composed symmetry certificate over a previously captured
-    /// projection or tau-confluence stage (used after `apply_symmetry_with_layout`
+    /// projection or tau-confluence stage (used after `apply_symmetry_with_spec`
     /// cleared the uncomposed stage).
     pub(super) fn record_composed_symmetry_stage(&mut self, mut stage: AppliedReductionStage, certificate: SymmetryCertificate) {
         debug_assert!(certificate.kind.covers_symmetry(), "symmetry certificate kind {:?} does not cover symmetry", certificate.kind);

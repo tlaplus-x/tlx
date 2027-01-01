@@ -7,6 +7,7 @@ use tlx_sema::builtins::Builtin;
 use tlx_value::{ops, ScalarsetLayout};
 
 use super::probe::{self, Admit, BfsVisitor, Visit};
+use super::symmetry::Perm;
 use super::*;
 
 #[derive(Clone, Debug)]
