@@ -5,13 +5,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::builtins::Builtin as B;
 use crate::hir::*;
 use crate::Program;
 
 use super::super::domain::{atoms_mutually_comparable, Atom, Domain};
 use super::super::equiv_sym::MovedKeys;
-use super::super::{detect_nat_counter_vars, eval_const_atom, is_inductively_nonneg, unwrap_tlc_eval, Branch, EvalCtx, ScalarsetLayout};
+use super::super::{
+    detect_nat_counter_vars, eval_const_atom, is_inductively_nonneg, peel_projection_spine, Branch, EvalCtx, ProjStep, ProjectionPolicy,
+    ScalarsetLayout,
+};
 
 /// Maximum recursive expansion depth for nested fixed-domain maps and records.
 pub(in crate::optimize::phase) const MAX_SLOT_DEPTH: usize = 3;
@@ -96,7 +98,7 @@ impl SlotTree {
     pub(super) fn walk_prefix(&self, ctx: EvalCtx<'_>, steps: &[ProjStep<'_>], aliases: &BTreeMap<LocalId, Atom>) -> (&Self, usize) {
         let mut cur = self;
         for (idx, step) in steps.iter().enumerate() {
-            let Some(resolved) = step.resolve(ctx, aliases) else {
+            let Some(resolved) = resolve_proj_step(step, ctx, aliases) else {
                 return (cur, idx);
             };
             let Some(next) = cur.child(&resolved) else {
@@ -122,7 +124,7 @@ impl SlotTree {
         let mut cur = self;
         let mut resolved_steps = Vec::with_capacity(path.len());
         for pk in path {
-            let Some(resolved) = ProjStep::from_except_key(pk).resolve(ctx, aliases) else {
+            let Some(resolved) = resolve_proj_step(&ProjStep::from_except_key(pk), ctx, aliases) else {
                 break;
             };
             let Some(next) = cur.child(&resolved) else {
@@ -144,61 +146,12 @@ pub(in crate::optimize::phase) enum SlotTarget<'a> {
     Subtree(&'a SlotTree),
 }
 
-/// Raw expression projection step peeled from nested `FnApp`, `Field`, or
-/// `ExceptKey` paths.
-pub(super) enum ProjStep<'a> {
-    Index(&'a [Expr]),
-    Field(&'a Arc<str>),
-}
-
-impl<'a> ProjStep<'a> {
-    fn from_except_key(key: &'a ExceptKey) -> Self {
-        match key {
-            ExceptKey::Index(ixs) => Self::Index(ixs),
-            ExceptKey::Field(f) => Self::Field(f),
-        }
+fn resolve_proj_step(step: &ProjStep<'_>, ctx: EvalCtx<'_>, aliases: &BTreeMap<LocalId, Atom>) -> Option<SlotStep> {
+    match step {
+        ProjStep::Index([arg]) => Some(SlotStep::Index(eval_const_atom(ctx, arg, aliases)?)),
+        ProjStep::Index(_) => None,
+        ProjStep::Field(f) => Some(SlotStep::Field((*f).clone())),
     }
-
-    fn resolve(&self, ctx: EvalCtx<'_>, aliases: &BTreeMap<LocalId, Atom>) -> Option<SlotStep> {
-        match self {
-            Self::Index(args) if args.len() == 1 => Some(SlotStep::Index(eval_const_atom(ctx, &args[0], aliases)?)),
-            Self::Index(_) => None,
-            Self::Field(f) => Some(SlotStep::Field((*f).clone())),
-        }
-    }
-}
-
-/// Peel nested `FnApp` and `Field` projections down to a root `Var(v)` (or
-/// `Prime(Var(v))` when `allow_prime` is true), returning steps in outer-to-inner
-/// application order (`v[k1][k2].f` -> `[Index([k1]), Index([k2]), Field("f")]`).
-pub(super) fn peel_projection_spine<'a>(expr: &'a Expr, allow_prime: bool) -> Option<(VarId, Vec<ProjStep<'a>>)> {
-    let mut rev_steps = Vec::new();
-    let mut cur = unwrap_tlc_eval(expr);
-    for _ in 0..64 {
-        match &*cur.kind {
-            ExprKind::Var(v) => {
-                rev_steps.reverse();
-                return Some((*v, rev_steps));
-            }
-            ExprKind::Builtin { op: B::Prime, args } if allow_prime && args.len() == 1 => {
-                if let ExprKind::Var(v) = &*unwrap_tlc_eval(&args[0]).kind {
-                    rev_steps.reverse();
-                    return Some((*v, rev_steps));
-                }
-                return None;
-            }
-            ExprKind::FnApp { func, args } => {
-                rev_steps.push(ProjStep::Index(args));
-                cur = unwrap_tlc_eval(func);
-            }
-            ExprKind::Field { record, field } => {
-                rev_steps.push(ProjStep::Field(field));
-                cur = unwrap_tlc_eval(record);
-            }
-            _ => return None,
-        }
-    }
-    None
 }
 
 /// Configuration controlling how [`SlotLayout::build`] expands and classifies
@@ -568,10 +521,10 @@ impl SlotLayout {
         expr: &Expr,
         aliases: &BTreeMap<LocalId, Atom>,
     ) -> Option<SlotTarget<'_>> {
-        let (v, steps) = peel_projection_spine(expr, false)?;
-        let root = self.var_slots.get(v.idx())?;
-        let (node, consumed) = root.walk_prefix(ctx, &steps, aliases);
-        if consumed != steps.len() {
+        let path = peel_projection_spine(expr, ProjectionPolicy::TLCEVAL_UNPRIMED)?;
+        let root = self.var_slots.get(path.root.idx())?;
+        let (node, consumed) = root.walk_prefix(ctx, &path.steps, aliases);
+        if consumed != path.steps.len() {
             return None;
         }
         match node {

@@ -429,3 +429,249 @@ fn expr_alpha_eq_covers_bignum_fairness_instvar_and_let() {
     // Non-identity outer binder renaming fails closed on `Let` because `DefId` bodies may capture outer locals.
     assert!(!expr_alpha_eq_with_bindings(&let_a, &let_a, &[(LocalId(1), LocalId(2))], None));
 }
+
+fn field(rec: Expr, name: &str) -> Expr {
+    e(ExprKind::Field { record: rec, field: name.into() })
+}
+
+fn index(func: Expr, args: Vec<Expr>) -> Expr {
+    e(ExprKind::FnApp { func, args })
+}
+
+fn prime(inner: Expr) -> Expr {
+    e(ExprKind::Builtin { op: B::Prime, args: vec![inner] })
+}
+
+fn tlc_eval(inner: Expr) -> Expr {
+    e(ExprKind::Builtin { op: B::TLCEval, args: vec![inner] })
+}
+
+fn str_lit(s: &str) -> Expr {
+    e(ExprKind::Str(s.into()))
+}
+
+#[test]
+fn peel_projection_spine_orders_scalar_field_map_record_and_multi_index_paths() {
+    let scalar = var(0);
+    let p_scalar = peel_projection_spine(&scalar, ProjectionPolicy::TLCEVAL_UNPRIMED).expect("scalar");
+    assert_eq!(p_scalar.root, VarId(0));
+    assert!(!p_scalar.root_primed);
+    assert!(p_scalar.steps.is_empty());
+
+    let fld = field(var(1), "mode");
+    let p_fld = peel_projection_spine(&fld, ProjectionPolicy::strict_unprimed(4)).expect("field");
+    assert_eq!(p_fld.root, VarId(1));
+    assert!(!p_fld.root_primed);
+    assert_eq!(p_fld.steps.len(), 1);
+    assert!(matches!(p_fld.steps[0], ProjStep::Field(f) if f.as_ref() == "mode"));
+    assert_eq!(p_fld.steps[0].field_or_str_key().map(|s| s.as_ref()), Some("mode"));
+
+    // String-key spelling `v["mode"]` stays `ProjStep::Index`, while `field_or_str_key` extracts it
+    // strictly (rejecting `TLCEval`-wrapped string keys, multi-arg subscripts, and non-string keys).
+    let str_idx = index(var(1), vec![str_lit("mode")]);
+    let p_str = peel_projection_spine(&str_idx, ProjectionPolicy::strict_unprimed(4)).expect("str index");
+    assert_eq!(p_str.root, VarId(1));
+    assert!(matches!(p_str.steps.as_slice(), [ProjStep::Index([a])] if matches!(&*a.kind, ExprKind::Str(s) if s.as_ref() == "mode")));
+    assert_eq!(p_str.steps[0].field_or_str_key().map(|s| s.as_ref()), Some("mode"));
+
+    let wrapped_str_idx = index(var(1), vec![tlc_eval(str_lit("mode"))]);
+    let p_wrapped_str = peel_projection_spine(&wrapped_str_idx, ProjectionPolicy::TLCEVAL_UNPRIMED).expect("wrapped str index");
+    assert!(p_wrapped_str.steps[0].field_or_str_key().is_none());
+
+    // Map-of-record: `v[k].f` -> `[Index([k]), Field("f")]` (root-outward).
+    let map_rec = field(index(var(2), vec![local(10)]), "buf");
+    let p_mr = peel_projection_spine(&map_rec, ProjectionPolicy::strict_unprimed(4)).expect("map-of-record");
+    assert_eq!(p_mr.root, VarId(2));
+    assert!(matches!(
+        p_mr.steps.as_slice(),
+        [ProjStep::Index([k]), ProjStep::Field(f)]
+            if matches!(&*k.kind, ExprKind::Local(LocalId(10))) && f.as_ref() == "buf"
+    ));
+
+    // Record-of-map: `v.a[k]` -> `[Field("a"), Index([k])]`.
+    let rec_map = index(field(var(2), "arr"), vec![num(1)]);
+    let p_rm = peel_projection_spine(&rec_map, ProjectionPolicy::strict_unprimed(4)).expect("record-of-map");
+    assert!(matches!(
+        p_rm.steps.as_slice(),
+        [ProjStep::Field(f), ProjStep::Index([k])] if f.as_ref() == "arr" && matches!(&*k.kind, ExprKind::Num(1))
+    ));
+
+    // Two-index and three-index reads preserve exact root-outward key order.
+    let two_idx = index(index(var(3), vec![num(1)]), vec![num(2)]);
+    let p2 = peel_projection_spine(&two_idx, ProjectionPolicy::TLCEVAL_UNPRIMED).expect("2-index");
+    assert_eq!(p2.root, VarId(3));
+    assert!(matches!(
+        p2.steps.as_slice(),
+        [ProjStep::Index([a]), ProjStep::Index([b])]
+            if matches!(&*a.kind, ExprKind::Num(1)) && matches!(&*b.kind, ExprKind::Num(2))
+    ));
+
+    let three_idx = index(index(index(var(4), vec![num(1)]), vec![num(2)]), vec![num(3)]);
+    let p3 = peel_projection_spine(&three_idx, ProjectionPolicy::TLCEVAL_UNPRIMED).expect("3-index");
+    assert_eq!(p3.root, VarId(4));
+    assert!(matches!(
+        p3.steps.as_slice(),
+        [ProjStep::Index([a]), ProjStep::Index([b]), ProjStep::Index([c])]
+            if matches!(&*a.kind, ExprKind::Num(1))
+                && matches!(&*b.kind, ExprKind::Num(2))
+                && matches!(&*c.kind, ExprKind::Num(3))
+    ));
+
+    // Multi-arg index slice is borrowed verbatim without collapsing or evaluating.
+    let multi_arg = field(index(var(5), vec![num(1), local(2)]), "tag");
+    let p_ma = peel_projection_spine(&multi_arg, ProjectionPolicy::TLCEVAL_UNPRIMED).expect("multi-arg");
+    assert!(matches!(
+        p_ma.steps.as_slice(),
+        [ProjStep::Index(args), ProjStep::Field(f)] if args.len() == 2 && f.as_ref() == "tag"
+    ));
+    assert!(p_ma.steps[0].field_or_str_key().is_none());
+
+    // `ProjStep::from_except_key` preserves structural variants faithfully.
+    let ek_field = ExceptKey::Field("x".into());
+    let ek_idx = ExceptKey::Index(vec![num(7), num(8)]);
+    assert!(matches!(ProjStep::from_except_key(&ek_field), ProjStep::Field(f) if f.as_ref() == "x"));
+    assert!(matches!(ProjStep::from_except_key(&ek_idx), ProjStep::Index(xs) if xs.len() == 2));
+}
+
+#[test]
+fn peel_projection_spine_distinguishes_primed_root_primed_key_and_double_prime() {
+    let primed_scalar = prime(var(0));
+    let primed_field = field(prime(var(0)), "f");
+    let primed_map_rec = field(index(prime(var(0)), vec![local(1)]), "f");
+    let primed_key_only = field(index(var(0), vec![prime(var(2))]), "f");
+    let primed_root_and_key = index(prime(var(0)), vec![prime(var(2))]);
+
+    // Primed roots require `RootPrimePolicy::Allow`.
+    for expr in [&primed_scalar, &primed_field, &primed_map_rec, &primed_root_and_key] {
+        assert!(peel_projection_spine(expr, ProjectionPolicy::TLCEVAL_UNPRIMED).is_none());
+        assert!(peel_projection_spine(expr, ProjectionPolicy::strict_unprimed(4)).is_none());
+        let p = peel_projection_spine(expr, ProjectionPolicy::strict_allow_root_prime(4)).expect("allow root prime");
+        assert_eq!(p.root, VarId(0));
+        assert!(p.root_primed);
+    }
+
+    // A primed index argument (`v[k'].f`) does NOT prime the root variable.
+    let pk = peel_projection_spine(&primed_key_only, ProjectionPolicy::strict_unprimed(4)).expect("primed key under forbid");
+    assert_eq!(pk.root, VarId(0));
+    assert!(!pk.root_primed);
+    assert!(matches!(
+        pk.steps.as_slice(),
+        [ProjStep::Index([arg]), ProjStep::Field(f)]
+            if matches!(&*arg.kind, ExprKind::Builtin { op: B::Prime, args } if args.len() == 1)
+                && f.as_ref() == "f"
+    ));
+
+    // Outer primes, mid-spine primes, double primes, and malformed-arity primes are rejected under ALL policies.
+    let outer_field_prime = prime(field(var(0), "f"));
+    let outer_map_prime = prime(index(var(0), vec![local(1)]));
+    let mid_spine_prime = field(prime(index(var(0), vec![local(1)])), "f");
+    let double_prime_root = prime(prime(var(0)));
+    let double_prime_field = field(prime(prime(var(0))), "f");
+    let double_prime_map = index(prime(prime(var(0))), vec![local(1)]);
+    let bad_arity_prime = e(ExprKind::Builtin { op: B::Prime, args: vec![var(0), var(1)] });
+
+    for bad in [
+        &outer_field_prime,
+        &outer_map_prime,
+        &mid_spine_prime,
+        &double_prime_root,
+        &double_prime_field,
+        &double_prime_map,
+        &bad_arity_prime,
+    ] {
+        for policy in [
+            ProjectionPolicy::TLCEVAL_UNPRIMED,
+            ProjectionPolicy::TLCEVAL_ALLOW_ROOT_PRIME,
+            ProjectionPolicy::strict_unprimed(8),
+            ProjectionPolicy::strict_allow_root_prime(8),
+        ] {
+            assert!(peel_projection_spine(bad, policy).is_none(), "must reject {bad:?} under {policy:?}");
+        }
+    }
+}
+
+#[test]
+fn peel_projection_spine_enforces_wrapper_policy_and_rejects_computed_roots() {
+    let wrapped_var = tlc_eval(var(0));
+    let wrapped_outer = tlc_eval(field(var(0), "f"));
+    let wrapped_inner = field(tlc_eval(var(0)), "f");
+    let wrapped_mid = field(index(tlc_eval(index(var(0), vec![num(1)])), vec![num(2)]), "f");
+    let wrapped_primed_root = index(tlc_eval(prime(tlc_eval(var(0)))), vec![num(1)]);
+
+    for unprimed in [&wrapped_var, &wrapped_outer, &wrapped_inner, &wrapped_mid] {
+        assert!(peel_projection_spine(unprimed, ProjectionPolicy::strict_unprimed(8)).is_none());
+        assert!(peel_projection_spine(unprimed, ProjectionPolicy::strict_allow_root_prime(8)).is_none());
+        let p = peel_projection_spine(unprimed, ProjectionPolicy::TLCEVAL_UNPRIMED).expect("strip TLCEval");
+        assert_eq!(p.root, VarId(0));
+        assert!(!p.root_primed);
+    }
+    assert!(peel_projection_spine(&wrapped_primed_root, ProjectionPolicy::strict_allow_root_prime(8)).is_none());
+    assert!(peel_projection_spine(&wrapped_primed_root, ProjectionPolicy::TLCEVAL_UNPRIMED).is_none());
+    let wp = peel_projection_spine(&wrapped_primed_root, ProjectionPolicy::TLCEVAL_ALLOW_ROOT_PRIME).expect("strip TLCEval + prime");
+    assert_eq!(wp.root, VarId(0));
+    assert!(wp.root_primed);
+    assert_eq!(wp.steps.len(), 1);
+
+    // Non-unary `TLCEval` is never treated as a transparent wrapper.
+    let bad_tlc_eval = e(ExprKind::Builtin { op: B::TLCEval, args: vec![var(0), num(1)] });
+    assert!(peel_projection_spine(&bad_tlc_eval, ProjectionPolicy::TLCEVAL_ALLOW_ROOT_PRIME).is_none());
+
+    // Computed or non-variable roots are rejected under every policy.
+    let computed_roots = [
+        local(0),
+        field(local(0), "f"),
+        index(e(ExprKind::Const(ConstId(0))), vec![num(1)]),
+        field(e(ExprKind::Record(vec![("f".into(), num(1))])), "f"),
+        field(e(ExprKind::Apply { op: OpRef::Def(DefId(0)), args: vec![] }), "f"),
+        index(e(ExprKind::If { cond: e(ExprKind::Bool(true)), then: var(0), els: var(1) }), vec![num(1)]),
+        field(e(ExprKind::At), "f"),
+        index(prime(local(0)), vec![num(1)]),
+    ];
+    for expr in &computed_roots {
+        assert!(peel_projection_spine(expr, ProjectionPolicy::TLCEVAL_ALLOW_ROOT_PRIME).is_none());
+        assert!(peel_projection_spine(expr, ProjectionPolicy::strict_allow_root_prime(8)).is_none());
+    }
+}
+
+#[test]
+fn peel_projection_spine_enforces_exact_step_depth_boundaries() {
+    let build_chain = |base: Expr, depth: usize| -> Expr {
+        let mut cur = base;
+        for i in 0..depth {
+            if i % 2 == 0 {
+                cur = index(cur, vec![num(i as i128)]);
+            } else {
+                cur = field(cur, &format!("f{i}"));
+            }
+        }
+        cur
+    };
+
+    // Exact default boundary: 63 steps accepted, 64 steps rejected (matching historical 64-iteration loop).
+    let at_63 = build_chain(var(0), MAX_PROJECTION_STEPS);
+    let p63: ProjectionPath<'_> = peel_projection_spine(&at_63, ProjectionPolicy::TLCEVAL_UNPRIMED).expect("63 steps accepted");
+    assert_eq!(p63.root, VarId(0));
+    assert!(!p63.root_primed);
+    assert_eq!(p63.steps.len(), MAX_PROJECTION_STEPS);
+    assert!(matches!(p63.steps[0], ProjStep::Index([a]) if matches!(&*a.kind, ExprKind::Num(0))));
+    assert!(matches!(p63.steps[MAX_PROJECTION_STEPS - 1], ProjStep::Index([a]) if matches!(&*a.kind, ExprKind::Num(62))));
+
+    let at_63_primed = build_chain(prime(var(0)), MAX_PROJECTION_STEPS);
+    let p63p = peel_projection_spine(&at_63_primed, ProjectionPolicy::TLCEVAL_ALLOW_ROOT_PRIME).expect("63 primed steps accepted");
+    assert!(p63p.root_primed);
+    assert_eq!(p63p.steps.len(), MAX_PROJECTION_STEPS);
+
+    let at_64 = build_chain(var(0), MAX_PROJECTION_STEPS + 1);
+    let at_64_primed = build_chain(prime(var(0)), MAX_PROJECTION_STEPS + 1);
+    assert!(peel_projection_spine(&at_64, ProjectionPolicy::TLCEVAL_UNPRIMED).is_none());
+    assert!(peel_projection_spine(&at_64_primed, ProjectionPolicy::TLCEVAL_ALLOW_ROOT_PRIME).is_none());
+
+    // Exact small caller-specific boundaries (`max_steps = 0, 1, 2`).
+    for max_steps in [0usize, 1, 2] {
+        let exact = build_chain(var(0), max_steps);
+        let over = build_chain(var(0), max_steps + 1);
+        let policy = ProjectionPolicy { wrappers: WrapperPolicy::Strict, root_prime: RootPrimePolicy::Forbid, max_steps };
+        assert_eq!(peel_projection_spine(&exact, policy).map(|p| p.steps.len()), Some(max_steps));
+        assert!(peel_projection_spine(&over, policy).is_none());
+    }
+}

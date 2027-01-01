@@ -13,12 +13,12 @@ use crate::{visit, Program};
 
 use super::super::domain::Atom;
 use super::super::{
-    collect_unchanged_vars, eval_const_exact_set, mentions_prime_or_unchanged, ordinary_unchanged, split_aliased_branches, unwrap_tlc_eval,
-    variable, EvalCtx,
+    collect_unchanged_vars, eval_const_exact_set, mentions_prime_or_unchanged, ordinary_unchanged, peel_projection_spine,
+    split_aliased_branches, unwrap_tlc_eval, variable, EvalCtx, ProjStep, ProjectionPolicy,
 };
 use super::guards::{extract_leading_guards, guards_mutually_exclusive, GuardAtom};
 use super::monotone::{classify_leaf_rhs, collect_branch_guards, GuardFact, LeafTarget};
-use super::slots::{peel_projection_spine, ProjStep, SlotLayout, SlotRef, SlotTree};
+use super::slots::{SlotLayout, SlotRef, SlotTree};
 
 /// Cumulative HIR node budget for conservative read extraction (`CODE-15`).
 pub(in crate::optimize::phase) const MAX_READ_WORK: usize = 4096;
@@ -1076,10 +1076,10 @@ fn record_expr_reads_rec(
             None => fp.mark_every_slot_read(),
         },
         ExprKind::FnApp { .. } | ExprKind::Field { .. } => {
-            if let Some((v, steps)) = peel_projection_spine(e, true) {
-                let (node, consumed) = layout.var_slots[v.idx()].walk_prefix(ctx, &steps, aliases);
+            if let Some(path) = peel_projection_spine(e, ProjectionPolicy::TLCEVAL_ALLOW_ROOT_PRIME) {
+                let (node, consumed) = layout.var_slots[path.root.idx()].walk_prefix(ctx, &path.steps, aliases);
                 fp.mark_slots_read(&node.all_slots());
-                for rem in &steps[consumed..] {
+                for rem in &path.steps[consumed..] {
                     if let ProjStep::Index(args) = rem {
                         for arg in *args {
                             record_expr_reads_rec(ctx, layout, arg, aliases, at_slots, fp, budget, depth + 1, exhausted);

@@ -863,3 +863,56 @@ Next == UnionOne \/ NestedAt
     assert!(!fp.reads(s2), "unrelated sibling s[2] must not be marked read");
     assert!(fp.reads(sx), "added payload x must be recorded as read");
 }
+
+#[test]
+fn three_index_tlceval_and_primed_slot_reads_follow_shared_projection_policy() {
+    let tla = r#"
+---- MODULE ThreeDim ----
+EXTENDS Naturals
+VARIABLES cube, rec
+Init ==
+  /\ cube = [a \in {1, 2} |-> [b \in {1, 2} |-> [c \in {1, 2} |-> 0]]]
+  /\ rec = [x |-> 0, y |-> 0]
+Step ==
+  /\ cube' = [cube EXCEPT ![1][2][1] = 1]
+  /\ rec' = [rec EXCEPT !.x = 1]
+Next == Step
+====
+"#;
+    let fix = Fixture::load("action-dep-3d-proj", tla, "INIT Init\nNEXT Next\n", &["Step"]);
+    let layout = fix.layout(SlotLayoutConfig::multi_dim());
+    let v_cube = fix.var_id("cube");
+    let v_rec = fix.var_id("rec");
+    let sp = Span::default();
+    let ex = |kind| Expr::new(kind, sp);
+    let idx = |f: Expr, n: i128| ex(ExprKind::FnApp { func: f, args: vec![ex(ExprKind::Num(n))] });
+    let tlc_eval = |inner: Expr| ex(ExprKind::Builtin { op: B::TLCEval, args: vec![inner] });
+    let prime = |inner: Expr| ex(ExprKind::Builtin { op: B::Prime, args: vec![inner] });
+
+    let leaf_121 = layout
+        .subtree_slots(v_cube, &[SlotStep::Index(Atom::Num(1)), SlotStep::Index(Atom::Num(2)), SlotStep::Index(Atom::Num(1))])
+        .expect("cube[1][2][1]")[0];
+    let leaf_211 = layout
+        .subtree_slots(v_cube, &[SlotStep::Index(Atom::Num(2)), SlotStep::Index(Atom::Num(1)), SlotStep::Index(Atom::Num(1))])
+        .expect("cube[2][1][1]")[0];
+    assert_ne!(leaf_121, leaf_211);
+
+    // 3-index path and `TLCEval`-wrapped 3-index path resolve identically, in root-outward order.
+    let e_121 = idx(idx(idx(ex(ExprKind::Var(v_cube)), 1), 2), 1);
+    let e_121_wrapped = tlc_eval(idx(tlc_eval(idx(idx(tlc_eval(ex(ExprKind::Var(v_cube))), 1), 2)), 1));
+    assert_eq!(layout.resolve_leaf_slot(fix.ctx(), &e_121, &BTreeMap::new()), Some(leaf_121));
+    assert_eq!(layout.resolve_leaf_slot(fix.ctx(), &e_121_wrapped, &BTreeMap::new()), Some(leaf_121));
+
+    // `resolve_leaf_slot` forbids primed roots, while `record_expr_reads` accepts primed root slots precisely.
+    let e_121_primed = idx(idx(idx(prime(ex(ExprKind::Var(v_cube))), 1), 2), 1);
+    assert!(layout.resolve_leaf_slot(fix.ctx(), &e_121_primed, &BTreeMap::new()).is_none());
+    let mut fp = ActionFootprint::empty(&layout);
+    record_expr_reads(fix.ctx(), &layout, &e_121_primed, &BTreeMap::new(), &mut fp);
+    assert!(fp.reads(leaf_121));
+    assert!(!fp.reads(leaf_211));
+
+    // String-key spelling `rec["x"]` resolves identically to `rec.x`.
+    let rec_x = layout.subtree_slots(v_rec, &[SlotStep::Field("x".into())]).expect("rec.x")[0];
+    let e_str = ex(ExprKind::FnApp { func: ex(ExprKind::Var(v_rec)), args: vec![ex(ExprKind::Str("x".into()))] });
+    assert_eq!(layout.resolve_leaf_slot(fix.ctx(), &e_str, &BTreeMap::new()), Some(rec_x));
+}

@@ -3,11 +3,12 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::{builtins::Builtin as B, hir::*, visit};
 
 use super::super::domain::{self, Atom, Domains};
-use super::super::{variable, Branch, CheckSpec};
+use super::super::{peel_projection_spine, variable, Branch, CheckSpec, ProjStep, ProjectionPolicy};
 use super::{Analysis, Control, Slot};
 
 /// Visitor callbacks for the single context-aware state-predicate traversal
@@ -166,6 +167,37 @@ fn unprime(e: &Expr) -> (&Expr, bool) {
     (e, false)
 }
 
+struct ActionLookupBase<'e> {
+    var: VarId,
+    key: Option<&'e Expr>,
+    map_primed: bool,
+    key_primed: bool,
+    double_primed: bool,
+}
+
+/// Peel the variable or keyed-map base of an action slot read (`v`, `v'`,
+/// `v[k]`, `v'[k]`, `(v[k])'`, or double-primed `(v'[k])'`), keeping outer
+/// lookup primes local and delegating the projection spine to
+/// [`peel_projection_spine`].
+fn peel_action_lookup_base<'e>(e: &'e Expr, keyed: bool) -> Option<ActionLookupBase<'e>> {
+    let (inner, lookup_primed) = unprime(e);
+    let policy = if keyed { ProjectionPolicy::strict_allow_root_prime(1) } else { ProjectionPolicy::strict_unprimed(0) };
+    let path = peel_projection_spine(inner, policy)?;
+    match (keyed, path.steps.as_slice()) {
+        (false, []) => {
+            Some(ActionLookupBase { var: path.root, key: None, map_primed: lookup_primed, key_primed: false, double_primed: false })
+        }
+        (true, [ProjStep::Index([key])]) => Some(ActionLookupBase {
+            var: path.root,
+            key: Some(key),
+            map_primed: lookup_primed || path.root_primed,
+            key_primed: lookup_primed,
+            double_primed: lookup_primed && path.root_primed,
+        }),
+        _ => None,
+    }
+}
+
 /// Recognize a slot or control lookup (`r.f`, `r[k].f`, `v`, `v[k]`, with at
 /// most one prime), returning `Some(ActionRead::Unsupported)` on a double-primed
 /// lookup or `None` when `e` is not a slot/control read.
@@ -175,53 +207,33 @@ fn classify_action_slot_read<'e>(
     is_projected: &impl Fn(VarId) -> bool,
     e: &'e Expr,
 ) -> Option<ActionRead<'e>> {
-    let is_managed = |v: VarId| v == control.var() || is_projected(v);
+    let keyed = keys.is_some();
     match control {
         Control::RecordField { var, field: ctrl_field } => {
             let ExprKind::Field { record, field } = &*e.kind else { return None };
-            let (record, lookup_primed) = unprime(record);
-            let slot = if field == ctrl_field { None } else { Some(Slot::RecordField(field.clone())) };
-            if keys.is_none() && variable(record, false) == Some(*var) {
-                return Some(ActionRead::Slot { slot, key: None, map_primed: lookup_primed, key_primed: false });
-            }
-            keys?;
-            let ExprKind::FnApp { func, args } = &*record.kind else { return None };
-            let [key] = args.as_slice() else { return None };
-            let (func, map_primed) = unprime(func);
-            if variable(func, false) != Some(*var) {
+            let base = peel_action_lookup_base(record, keyed)?;
+            if base.var != *var {
                 return None;
             }
-            if lookup_primed && map_primed {
+            if base.double_primed {
                 return Some(ActionRead::Unsupported);
             }
-            Some(ActionRead::Slot { slot, key: Some(key), map_primed: lookup_primed || map_primed, key_primed: lookup_primed })
+            let slot = if field == ctrl_field { None } else { Some(Slot::RecordField(field.clone())) };
+            Some(ActionRead::Slot { slot, key: base.key, map_primed: base.map_primed, key_primed: base.key_primed })
         }
         Control::Var { var: ctrl } => {
-            if keys.is_none() {
-                let (inner, primed) = unprime(e);
-                let v = variable(inner, false)?;
-                let slot = if v == *ctrl {
-                    None
-                } else if is_projected(v) {
-                    Some(Slot::CompanionVar(v))
-                } else {
-                    return None;
-                };
-                return Some(ActionRead::Slot { slot, key: None, map_primed: primed, key_primed: false });
-            }
-            let (outer, lookup_primed) = unprime(e);
-            let ExprKind::FnApp { func, args } = &*outer.kind else { return None };
-            let [key] = args.as_slice() else { return None };
-            let (f, map_primed) = unprime(func);
-            let v = variable(f, false)?;
-            if !is_managed(v) {
+            let base = peel_action_lookup_base(e, keyed)?;
+            let slot = if base.var == *ctrl {
+                None
+            } else if is_projected(base.var) {
+                Some(Slot::CompanionVar(base.var))
+            } else {
                 return None;
-            }
-            if lookup_primed && map_primed {
+            };
+            if base.double_primed {
                 return Some(ActionRead::Unsupported);
             }
-            let slot = if v == *ctrl { None } else { Some(Slot::CompanionVar(v)) };
-            Some(ActionRead::Slot { slot, key: Some(key), map_primed: lookup_primed || map_primed, key_primed: lookup_primed })
+            Some(ActionRead::Slot { slot, key: base.key, map_primed: base.map_primed, key_primed: base.key_primed })
         }
     }
 }
@@ -413,74 +425,48 @@ impl Analysis<'_> {
         Some(())
     }
 
+    /// Peel an unprimed lookup matching this analysis's control/key shape,
+    /// returning `(root_var, optional_record_field, optional_index_expr)`.
+    fn peel_unprimed_lookup<'e>(&self, e: &'e Expr) -> Option<(VarId, Option<&'e Arc<str>>, Option<&'e Expr>)> {
+        let keyed = self.keys.is_some();
+        match &self.control {
+            Control::RecordField { .. } => {
+                let path = peel_projection_spine(e, ProjectionPolicy::strict_unprimed(if keyed { 2 } else { 1 }))?;
+                match (keyed, path.steps.as_slice()) {
+                    (false, [ProjStep::Field(field)]) => Some((path.root, Some(field), None)),
+                    (true, [ProjStep::Index([key]), ProjStep::Field(field)]) => Some((path.root, Some(field), Some(key))),
+                    _ => None,
+                }
+            }
+            Control::Var { .. } => {
+                let path = peel_projection_spine(e, ProjectionPolicy::strict_unprimed(usize::from(keyed)))?;
+                match (keyed, path.steps.as_slice()) {
+                    (false, []) => Some((path.root, None, None)),
+                    (true, [ProjStep::Index([key])]) => Some((path.root, None, Some(key))),
+                    _ => None,
+                }
+            }
+        }
+    }
+
     /// Recognize a control-phase read (returning the optional index expression).
     pub(in crate::optimize::phase::liveness) fn control_read<'e>(&self, e: &'e Expr) -> Option<Option<&'e Expr>> {
+        let (v, field, key) = self.peel_unprimed_lookup(e)?;
         match &self.control {
-            Control::RecordField { var, field } => {
-                let ExprKind::Field { record, field: f } = &*e.kind else { return None };
-                if f != field {
-                    return None;
-                }
-                if self.keys.is_none() && variable(record, false) == Some(*var) {
-                    return Some(None);
-                }
-                if self.keys.is_some() {
-                    if let ExprKind::FnApp { func, args } = &*record.kind {
-                        if variable(func, false) == Some(*var) && args.len() == 1 {
-                            return Some(Some(&args[0]));
-                        }
-                    }
-                }
-                None
-            }
-            Control::Var { var } => {
-                if self.keys.is_none() && variable(e, false) == Some(*var) {
-                    return Some(None);
-                }
-                if self.keys.is_some() {
-                    if let ExprKind::FnApp { func, args } = &*e.kind {
-                        if variable(func, false) == Some(*var) && args.len() == 1 {
-                            return Some(Some(&args[0]));
-                        }
-                    }
-                }
-                None
-            }
+            Control::RecordField { var, field: ctrl_field } => (v == *var && field == Some(ctrl_field)).then_some(key),
+            Control::Var { var } => (v == *var).then_some(key),
         }
     }
 
     /// Recognize a data-slot read, returning `(slot, optional_index_expr)`.
     pub(in crate::optimize::phase::liveness) fn slot_read<'e>(&self, e: &'e Expr) -> Option<(Slot, Option<&'e Expr>)> {
+        let (v, field, key) = self.peel_unprimed_lookup(e)?;
         match &self.control {
             Control::RecordField { var, field: ctrl_field } => {
-                let ExprKind::Field { record, field } = &*e.kind else { return None };
-                if field == ctrl_field {
-                    return None;
-                }
-                if self.keys.is_none() && variable(record, false) == Some(*var) {
-                    return Some((Slot::RecordField(field.clone()), None));
-                }
-                if self.keys.is_some() {
-                    if let ExprKind::FnApp { func, args } = &*record.kind {
-                        if variable(func, false) == Some(*var) && args.len() == 1 {
-                            return Some((Slot::RecordField(field.clone()), Some(&args[0])));
-                        }
-                    }
-                }
-                None
+                let field = field?;
+                (v == *var && field != ctrl_field).then(|| (Slot::RecordField(field.clone()), key))
             }
-            Control::Var { .. } => {
-                if self.keys.is_none() {
-                    let v = variable(e, false)?;
-                    return self.is_projected_var(v).then_some((Slot::CompanionVar(v), None));
-                }
-                let ExprKind::FnApp { func, args } = &*e.kind else { return None };
-                if args.len() != 1 {
-                    return None;
-                }
-                let v = variable(func, false)?;
-                self.is_projected_var(v).then_some((Slot::CompanionVar(v), Some(&args[0])))
-            }
+            Control::Var { .. } => self.is_projected_var(v).then_some((Slot::CompanionVar(v), key)),
         }
     }
 
@@ -1214,5 +1200,241 @@ Next == \E k \in {1, 2}, n \in {0, 1} :
                 busy_only
             );
         }
+    }
+
+    fn var(id: u32) -> Expr {
+        ex(ExprKind::Var(VarId(id)))
+    }
+
+    fn field(record: Expr, name: &str) -> Expr {
+        ex(ExprKind::Field { record, field: name.into() })
+    }
+
+    fn idx(func: Expr, args: Vec<Expr>) -> Expr {
+        ex(ExprKind::FnApp { func, args })
+    }
+
+    fn prime(inner: Expr) -> Expr {
+        ex(ExprKind::Builtin { op: B::Prime, args: vec![inner] })
+    }
+
+    fn tlc_eval(inner: Expr) -> Expr {
+        ex(ExprKind::Builtin { op: B::TLCEval, args: vec![inner] })
+    }
+
+    fn assert_action_slot(
+        res: Option<ActionRead<'_>>,
+        expect_slot: Option<Slot>,
+        expect_has_key: bool,
+        expect_map_primed: bool,
+        expect_key_primed: bool,
+    ) {
+        match res {
+            Some(ActionRead::Slot { slot, key, map_primed, key_primed }) => {
+                assert_eq!(slot, expect_slot);
+                assert_eq!(key.is_some(), expect_has_key);
+                assert_eq!(map_primed, expect_map_primed);
+                assert_eq!(key_primed, expect_key_primed);
+            }
+            _ => panic!("expected ActionRead::Slot"),
+        }
+    }
+
+    #[test]
+    fn classify_action_slot_read_preserves_record_field_prime_wrapper_and_depth_boundaries() {
+        let keys = keys_set();
+        let k = ex(ExprKind::Local(LocalId(0)));
+        let k_primed = prime(var(2));
+        let no_proj = |_: VarId| false;
+        let rec_ctrl = Control::RecordField { var: VarId(0), field: "mode".into() };
+
+        // Unkeyed RecordField (`r.mode`, `r'.mode`, `r.buf`).
+        assert_action_slot(classify_action_slot_read(&rec_ctrl, None, &no_proj, &field(var(0), "mode")), None, false, false, false);
+        assert_action_slot(classify_action_slot_read(&rec_ctrl, None, &no_proj, &field(prime(var(0)), "mode")), None, false, true, false);
+        assert_action_slot(
+            classify_action_slot_read(&rec_ctrl, None, &no_proj, &field(var(0), "buf")),
+            Some(Slot::RecordField("buf".into())),
+            false,
+            false,
+            false,
+        );
+        for bad in [
+            prime(field(var(0), "mode")),
+            field(prime(prime(var(0))), "mode"),
+            idx(var(0), vec![ex(ExprKind::Str("mode".into()))]),
+            field(idx(var(0), vec![k.clone()]), "mode"),
+            field(tlc_eval(var(0)), "mode"),
+            tlc_eval(field(var(0), "mode")),
+            field(var(1), "mode"),
+            field(ex(ExprKind::Local(LocalId(0))), "mode"),
+        ] {
+            assert!(classify_action_slot_read(&rec_ctrl, None, &no_proj, &bad).is_none(), "unkeyed rec reject {bad:?}");
+        }
+
+        // Keyed RecordField (`r[k].f`, `r'[k].f`, `(r[k])'.f`, `(r'[k])'.f`, `r[k'].f`, `(r[k'])'.f`).
+        assert_action_slot(
+            classify_action_slot_read(&rec_ctrl, Some(&keys), &no_proj, &field(idx(var(0), vec![k.clone()]), "mode")),
+            None,
+            true,
+            false,
+            false,
+        );
+        assert_action_slot(
+            classify_action_slot_read(&rec_ctrl, Some(&keys), &no_proj, &field(idx(prime(var(0)), vec![k.clone()]), "buf")),
+            Some(Slot::RecordField("buf".into())),
+            true,
+            true,
+            false,
+        );
+        assert_action_slot(
+            classify_action_slot_read(&rec_ctrl, Some(&keys), &no_proj, &field(prime(idx(var(0), vec![k.clone()])), "buf")),
+            Some(Slot::RecordField("buf".into())),
+            true,
+            true,
+            true,
+        );
+        assert_action_slot(
+            classify_action_slot_read(&rec_ctrl, Some(&keys), &no_proj, &field(idx(var(0), vec![k_primed.clone()]), "buf")),
+            Some(Slot::RecordField("buf".into())),
+            true,
+            false,
+            false,
+        );
+        assert_action_slot(
+            classify_action_slot_read(&rec_ctrl, Some(&keys), &no_proj, &field(prime(idx(var(0), vec![k_primed])), "buf")),
+            Some(Slot::RecordField("buf".into())),
+            true,
+            true,
+            true,
+        );
+        assert!(matches!(
+            classify_action_slot_read(&rec_ctrl, Some(&keys), &no_proj, &field(prime(idx(prime(var(0)), vec![k.clone()])), "buf")),
+            Some(ActionRead::Unsupported)
+        ));
+        // Double-primed lookup on an UNMANAGED var returns `None`, not `Unsupported`.
+        assert!(classify_action_slot_read(&rec_ctrl, Some(&keys), &no_proj, &field(prime(idx(prime(var(2)), vec![k.clone()])), "buf"))
+            .is_none());
+        for bad in [
+            field(var(0), "mode"),
+            prime(field(idx(var(0), vec![k.clone()]), "mode")),
+            field(idx(prime(prime(var(0))), vec![k.clone()]), "mode"),
+            field(prime(prime(idx(var(0), vec![k.clone()]))), "mode"),
+            idx(idx(var(0), vec![k.clone()]), vec![ex(ExprKind::Str("mode".into()))]),
+            field(idx(var(0), vec![k.clone(), k.clone()]), "mode"),
+            field(idx(idx(var(0), vec![k.clone()]), vec![k.clone()]), "mode"),
+            field(tlc_eval(idx(var(0), vec![k.clone()])), "mode"),
+            field(idx(tlc_eval(var(0)), vec![k.clone()]), "mode"),
+        ] {
+            assert!(classify_action_slot_read(&rec_ctrl, Some(&keys), &no_proj, &bad).is_none(), "keyed rec reject {bad:?}");
+        }
+
+        // `control_read` and `slot_read` on unkeyed and keyed RecordField accept exact unprimed shapes only.
+        let (domains, phases, fix_keys) = keyed_companion_fixture();
+        let make_rec_analysis = |ks| Analysis {
+            domains: &domains,
+            control: rec_ctrl.clone(),
+            phases: &phases,
+            keys: ks,
+            live: BTreeMap::new(),
+            projected_vars: BTreeSet::new(),
+            remaining: 100,
+        };
+        let a_unkeyed = make_rec_analysis(None);
+        assert!(a_unkeyed.control_read(&field(var(0), "mode")).is_some_and(|o| o.is_none()));
+        assert!(a_unkeyed.slot_read(&field(var(0), "buf")).is_some_and(|(s, o)| s == Slot::RecordField("buf".into()) && o.is_none()));
+        assert!(a_unkeyed.control_read(&field(prime(var(0)), "mode")).is_none());
+        assert!(a_unkeyed.slot_read(&idx(var(0), vec![ex(ExprKind::Str("buf".into()))])).is_none());
+        assert!(a_unkeyed.control_read(&field(idx(var(0), vec![k.clone()]), "mode")).is_none());
+        assert!(a_unkeyed.slot_read(&field(tlc_eval(var(0)), "buf")).is_none());
+
+        let a_keyed = make_rec_analysis(Some(&fix_keys));
+        assert!(a_keyed.control_read(&field(idx(var(0), vec![k.clone()]), "mode")).is_some_and(|o| o.is_some()));
+        assert!(a_keyed
+            .slot_read(&field(idx(var(0), vec![k.clone()]), "buf"))
+            .is_some_and(|(s, o)| s == Slot::RecordField("buf".into()) && o.is_some()));
+        assert!(a_keyed.control_read(&field(var(0), "mode")).is_none());
+        assert!(a_keyed.slot_read(&field(idx(prime(var(0)), vec![k.clone()]), "buf")).is_none());
+        assert!(a_keyed.slot_read(&idx(idx(var(0), vec![k.clone()]), vec![ex(ExprKind::Str("buf".into()))])).is_none());
+        assert!(a_keyed.control_read(&field(tlc_eval(idx(var(0), vec![k])), "mode")).is_none());
+    }
+
+    #[test]
+    fn classify_action_slot_read_and_unprimed_lookups_preserve_var_prime_wrapper_and_depth_boundaries() {
+        let keys = keys_set();
+        let k = ex(ExprKind::Local(LocalId(0)));
+        let k_primed = prime(var(2));
+        let is_proj_var = |v: VarId| v == VarId(1);
+        let var_ctrl = Control::Var { var: VarId(0) };
+
+        // Unkeyed and keyed Control::Var (`pc`, `pc'`, `buf[k]`, `buf'[k]`, `(buf[k])'`, `(buf'[k])'`).
+        assert_action_slot(classify_action_slot_read(&var_ctrl, None, &is_proj_var, &var(0)), None, false, false, false);
+        assert_action_slot(classify_action_slot_read(&var_ctrl, None, &is_proj_var, &prime(var(0))), None, false, true, false);
+        assert_action_slot(
+            classify_action_slot_read(&var_ctrl, None, &is_proj_var, &prime(var(1))),
+            Some(Slot::CompanionVar(VarId(1))),
+            false,
+            true,
+            false,
+        );
+        assert!(classify_action_slot_read(&var_ctrl, None, &is_proj_var, &var(2)).is_none());
+        assert!(classify_action_slot_read(&var_ctrl, None, &is_proj_var, &prime(prime(var(0)))).is_none());
+        assert!(classify_action_slot_read(&var_ctrl, None, &is_proj_var, &tlc_eval(var(0))).is_none());
+
+        assert_action_slot(
+            classify_action_slot_read(&var_ctrl, Some(&keys), &is_proj_var, &idx(var(0), vec![k.clone()])),
+            None,
+            true,
+            false,
+            false,
+        );
+        assert_action_slot(
+            classify_action_slot_read(&var_ctrl, Some(&keys), &is_proj_var, &idx(prime(var(1)), vec![k.clone()])),
+            Some(Slot::CompanionVar(VarId(1))),
+            true,
+            true,
+            false,
+        );
+        assert_action_slot(
+            classify_action_slot_read(&var_ctrl, Some(&keys), &is_proj_var, &prime(idx(var(1), vec![k.clone()]))),
+            Some(Slot::CompanionVar(VarId(1))),
+            true,
+            true,
+            true,
+        );
+        assert_action_slot(
+            classify_action_slot_read(&var_ctrl, Some(&keys), &is_proj_var, &idx(var(1), vec![k_primed])),
+            Some(Slot::CompanionVar(VarId(1))),
+            true,
+            false,
+            false,
+        );
+        assert!(matches!(
+            classify_action_slot_read(&var_ctrl, Some(&keys), &is_proj_var, &prime(idx(prime(var(1)), vec![k.clone()]))),
+            Some(ActionRead::Unsupported)
+        ));
+        assert!(classify_action_slot_read(&var_ctrl, Some(&keys), &is_proj_var, &prime(idx(prime(var(2)), vec![k.clone()]))).is_none());
+        for bad in [
+            var(0),
+            prime(var(0)),
+            idx(prime(prime(var(0))), vec![k.clone()]),
+            prime(prime(idx(var(0), vec![k.clone()]))),
+            idx(var(0), vec![k.clone(), k.clone()]),
+            idx(idx(var(0), vec![k.clone()]), vec![k.clone()]),
+            field(var(0), "mode"),
+            tlc_eval(idx(var(0), vec![k.clone()])),
+            idx(tlc_eval(var(0)), vec![k.clone()]),
+        ] {
+            assert!(classify_action_slot_read(&var_ctrl, Some(&keys), &is_proj_var, &bad).is_none(), "keyed var reject {bad:?}");
+        }
+
+        // `control_read` and `slot_read` on keyed companion analysis accept exact unprimed paths only.
+        let (domains, phases, fix_keys) = keyed_companion_fixture();
+        let a = make_companion_analysis(&domains, &phases, &fix_keys);
+        assert!(a.control_read(&idx(var(0), vec![k.clone()])).is_some_and(|o| o.is_some()));
+        assert!(a.slot_read(&idx(var(1), vec![k.clone()])).is_some_and(|(s, o)| s == Slot::CompanionVar(VarId(1)) && o.is_some()));
+        assert!(a.control_read(&idx(prime(var(0)), vec![k.clone()])).is_none());
+        assert!(a.slot_read(&prime(idx(var(1), vec![k.clone()]))).is_none());
+        assert!(a.control_read(&tlc_eval(idx(var(0), vec![k.clone()]))).is_none());
+        assert!(a.slot_read(&idx(idx(var(1), vec![k.clone()]), vec![k])).is_none());
     }
 }
