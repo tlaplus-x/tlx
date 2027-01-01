@@ -18,7 +18,8 @@ use super::super::action_dep::{
 use super::super::domain::{atoms_mutually_comparable, Atom};
 use super::super::equiv_sym::MovedKeys;
 use super::super::{
-    compute_dag_ranks, eval_const_atom, eval_const_exact_set, unwrap_tlc_eval, Branch, CheckSpec, EvalCtx, ScalarsetLayout,
+    compute_dag_ranks, eval_const_atom, eval_const_exact_set, peel_projection_spine, unwrap_tlc_eval, Branch, CheckSpec, EvalCtx, ProjStep,
+    ProjectionPolicy, ScalarsetLayout,
 };
 use super::mono::{analyze_action_set_info, ActionSetInfo, MonoGuardAst, SetOp, DUMMY_MONO_LOCAL};
 use super::tau::{extract_tau_candidate, TauCandidate, TauNatOpWithBound};
@@ -726,26 +727,19 @@ fn tree_has_set_leaf(tree: &SlotTree) -> bool {
 /// (skipping fixed `Field` steps so the returned vector aligns 1-to-1 with the
 /// map-index levels of `SlotTree::Map` along the path).
 fn extract_slot_key_locals(e: &Expr) -> Vec<Option<LocalId>> {
-    let mut rev = Vec::new();
-    let mut cur = unwrap_tlc_eval(e);
-    loop {
-        match &*cur.kind {
-            ExprKind::FnApp { func, args } if args.len() == 1 => {
-                let lid = match &*unwrap_tlc_eval(&args[0]).kind {
-                    ExprKind::Local(l) => Some(*l),
-                    _ => None,
-                };
-                rev.push(lid);
-                cur = unwrap_tlc_eval(func);
-            }
-            ExprKind::Field { record, .. } => {
-                cur = unwrap_tlc_eval(record);
-            }
-            _ => break,
-        }
-    }
-    rev.reverse();
-    rev
+    let Some(path) = peel_projection_spine(e, ProjectionPolicy::TLCEVAL_UNPRIMED) else {
+        return Vec::new();
+    };
+    path.steps
+        .into_iter()
+        .filter_map(|step| match step {
+            ProjStep::Index([arg]) => Some(match &*unwrap_tlc_eval(arg).kind {
+                ExprKind::Local(l) => Some(*l),
+                _ => None,
+            }),
+            ProjStep::Field(_) | ProjStep::Index(_) => None,
+        })
+        .collect()
 }
 
 /// Attempt to absorb a single positive-polarity anti-monotone set conjunct

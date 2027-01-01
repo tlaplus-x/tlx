@@ -8,10 +8,11 @@ use crate::hir::*;
 
 use super::super::domain::{Atom, Domain, Locals};
 use super::super::{
-    eval_const_atom, eval_const_exact_set, expr_structurally_eq, mentions_prime_or_unchanged, unwrap_tlc_eval, variable, EvalCtx,
+    eval_const_atom, eval_const_exact_set, expr_structurally_eq, mentions_prime_or_unchanged, peel_projection_spine, unwrap_tlc_eval,
+    variable, EvalCtx, ProjStep, ProjectionPolicy,
 };
 use super::effects::SlotEffect;
-use super::slots::{peel_projection_spine, ProjStep, SlotLayout, SlotRef};
+use super::slots::{SlotLayout, SlotRef};
 
 /// An active unprimed branch/conditional guard fact available while classifying
 /// an assignment RHS.
@@ -68,13 +69,13 @@ pub(super) fn expr_matches_target(
             if matches!(&*expr.kind, ExprKind::At) {
                 return true;
             }
-            let Some((v, steps)) = peel_projection_spine(expr, false) else {
+            let Some(proj) = peel_projection_spine(expr, ProjectionPolicy::TLCEVAL_UNPRIMED) else {
                 return false;
             };
-            if v != var || steps.len() != path.len() {
+            if proj.root != var || proj.steps.len() != path.len() {
                 return false;
             }
-            steps.iter().zip(path).all(|(step, key)| match (step, key) {
+            proj.steps.iter().zip(path).all(|(step, key)| match (step, key) {
                 (ProjStep::Field(f1), ExceptKey::Field(f2)) => *f1 == f2,
                 (ProjStep::Index(a1), ExceptKey::Index(a2)) => {
                     a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| expr_structurally_eq(x, y))

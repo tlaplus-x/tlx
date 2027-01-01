@@ -13,7 +13,7 @@ pub(in crate::optimize::phase) use super::super::const_fold::simplify_derived_ex
 use super::super::{
     collect_free_locals, collect_phase_vars,
     const_fold::{const_int, const_prim, const_set_elems, ConstPrim},
-    erasure::record_fields::{decompose_exact_record, is_var_field_read, rewrite_record_domains},
+    erasure::record_fields::{decompose_exact_record, is_primed_var_field_read, is_var_field_read, rewrite_record_domains},
     expr_alpha_eq,
     sym_totality::{CheckEnv, ConstInfo, Shape, TotalityChecker},
     try_subst_local, variable, Branch, CheckSpec, OwnedCheckSpec,
@@ -513,20 +513,10 @@ fn try_reduce_record_field(
                 return no_local_capture(rep, shadowed).then(|| Some(rep.clone()));
             }
         }
-        match &*e.kind {
-            ExprKind::Field { record, field: f } if &**f == field && variable(record, true) == Some(var) => {
-                if let Some(rep) = primed_rep {
-                    return no_local_capture(rep, shadowed).then(|| Some(rep.clone()));
-                }
+        if is_primed_var_field_read(e, var, field) {
+            if let Some(rep) = primed_rep {
+                return no_local_capture(rep, shadowed).then(|| Some(rep.clone()));
             }
-            ExprKind::FnApp { func, args }
-                if args.len() == 1 && variable(func, true) == Some(var) && matches!(&*args[0].kind, ExprKind::Str(f) if &**f == field) =>
-            {
-                if let Some(rep) = primed_rep {
-                    return no_local_capture(rep, shadowed).then(|| Some(rep.clone()));
-                }
-            }
-            _ => {}
         }
     } else if is_var_field_read(e, Some(var), field) {
         if let Some(rep) = primed_rep {

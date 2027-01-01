@@ -2,11 +2,17 @@
 //! passes.
 //!
 //! These queries inspect only [`Expr`] structure: the shape of an `UNCHANGED`
-//! argument, whether a variable or local is referenced, the highest allocated
-//! `LocalId`, and syntactic comparison. They carry no pass-specific domain,
-//! field-summary or certificate-IR rules; those stay with the pass that owns
-//! them (for example the `independent` rules of the age, threshold and nested
-//! ordered emitters).
+//! argument, projection-path peeling, whether a variable or local is
+//! referenced, the highest allocated `LocalId`, and syntactic comparison. They
+//! carry no pass-specific domain, field-summary or certificate-IR rules; those
+//! stay with the pass that owns them (for example the `independent` rules of
+//! the age, threshold and nested ordered emitters).
+
+mod projection;
+
+pub(in crate::optimize::phase) use projection::{peel_projection_spine, ProjStep, ProjectionPolicy};
+#[cfg(test)]
+pub(in crate::optimize::phase) use projection::{ProjectionPath, RootPrimePolicy, WrapperPolicy, MAX_PROJECTION_STEPS};
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 

@@ -11,8 +11,8 @@ use crate::{
 };
 
 use super::super::{
-    expr_structurally_eq, mentions_phase_var, mentions_var, ordinary_unchanged, try_subst_at_bounded_tracked, variable, Branch,
-    MAX_SUBST_DEPTH,
+    expr_structurally_eq, mentions_phase_var, mentions_var, ordinary_unchanged, peel_projection_spine, try_subst_at_bounded_tracked,
+    variable, Branch, ProjectionPolicy, MAX_SUBST_DEPTH,
 };
 
 const MAX_DECOMPOSE_DEPTH: usize = 64;
@@ -59,31 +59,30 @@ pub(in crate::optimize::phase) enum RecordBranchBinding {
     Assign { term_idx: usize, decomposed: DecomposedRecord },
 }
 
+fn extract_var_field_read_with_policy(e: &Expr, policy: ProjectionPolicy) -> Option<(VarId, &Arc<str>, bool)> {
+    let path = peel_projection_spine(e, policy)?;
+    let [step] = path.steps.as_slice() else { return None };
+    let field = step.field_or_str_key()?;
+    Some((path.root, field, path.root_primed))
+}
+
 /// Check if `e` is `v.field` or `v["field"]` for the given state variable `v`.
 pub(in crate::optimize::phase) fn is_var_field_read(e: &Expr, var: Option<VarId>, field: &str) -> bool {
     let Some(v) = var else { return false };
-    match &*e.kind {
-        ExprKind::Field { record, field: f } => matches!(&*record.kind, ExprKind::Var(u) if *u == v) && &**f == field,
-        ExprKind::FnApp { func, args } if args.len() == 1 => {
-            matches!(&*func.kind, ExprKind::Var(u) if *u == v) && matches!(&*args[0].kind, ExprKind::Str(f) if &**f == field)
-        }
-        _ => false,
-    }
+    extract_var_field_read_with_policy(e, ProjectionPolicy::strict_unprimed(1)).is_some_and(|(u, f, _)| u == v && &**f == field)
+}
+
+/// Check if `e` is `v'.field` or `v'["field"]` (single prime on the root variable)
+/// for the given state variable `v`.
+pub(in crate::optimize::phase) fn is_primed_var_field_read(e: &Expr, var: VarId, field: &str) -> bool {
+    extract_var_field_read_with_policy(e, ProjectionPolicy::strict_allow_root_prime(1))
+        .is_some_and(|(u, f, primed)| primed && u == var && &**f == field)
 }
 
 /// Extract `(var, field)` if `e` is `v.field` or `v["field"]` (unprimed).
 pub(in crate::optimize::phase) fn extract_var_field_read(e: &Expr) -> Option<(VarId, Arc<str>)> {
-    match &*e.kind {
-        ExprKind::Field { record, field } => match &*record.kind {
-            ExprKind::Var(v) => Some((*v, field.clone())),
-            _ => None,
-        },
-        ExprKind::FnApp { func, args } if args.len() == 1 => match (&*func.kind, &*args[0].kind) {
-            (ExprKind::Var(v), ExprKind::Str(field)) => Some((*v, field.clone())),
-            _ => None,
-        },
-        _ => None,
-    }
+    let (v, field, _) = extract_var_field_read_with_policy(e, ProjectionPolicy::strict_unprimed(1))?;
+    Some((v, field.clone()))
 }
 
 /// Statically decompose `e` into a fixed-key record map across `Record`,
@@ -932,4 +931,92 @@ pub(in crate::optimize::phase) fn build_narrowed_record_assign(
     let live_entries = plan.live_fields.iter().map(|f| (f.clone(), decomposed.fields[f].clone())).collect();
     let rhs = Expr::new(ExprKind::Record(live_entries), span);
     Expr::new(ExprKind::Builtin { op: B::Eq, args: vec![lhs, rhs] }, span)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ex(kind: ExprKind) -> Expr {
+        Expr::new(kind, Span::default())
+    }
+
+    fn var(id: u32) -> Expr {
+        ex(ExprKind::Var(VarId(id)))
+    }
+
+    fn field(record: Expr, name: &str) -> Expr {
+        ex(ExprKind::Field { record, field: name.into() })
+    }
+
+    fn idx(func: Expr, args: Vec<Expr>) -> Expr {
+        ex(ExprKind::FnApp { func, args })
+    }
+
+    fn prime(inner: Expr) -> Expr {
+        ex(ExprKind::Builtin { op: B::Prime, args: vec![inner] })
+    }
+
+    fn tlc_eval(inner: Expr) -> Expr {
+        ex(ExprKind::Builtin { op: B::TLCEval, args: vec![inner] })
+    }
+
+    fn str_lit(s: &str) -> Expr {
+        ex(ExprKind::Str(s.into()))
+    }
+
+    #[test]
+    fn field_read_helpers_preserve_exact_spelling_prime_wrapper_and_depth_boundaries() {
+        let dot = field(var(0), "live");
+        let bracket = idx(var(0), vec![str_lit("live")]);
+        let primed_dot = field(prime(var(0)), "live");
+        let primed_bracket = idx(prime(var(0)), vec![str_lit("live")]);
+
+        // Unprimed direct reads (`v.f` and `v["f"]`).
+        for expr in [&dot, &bracket] {
+            assert!(is_var_field_read(expr, Some(VarId(0)), "live"));
+            assert!(!is_var_field_read(expr, Some(VarId(1)), "live"));
+            assert!(!is_var_field_read(expr, Some(VarId(0)), "dead"));
+            assert!(!is_var_field_read(expr, None, "live"));
+            assert!(!is_primed_var_field_read(expr, VarId(0), "live"));
+            assert_eq!(extract_var_field_read(expr), Some((VarId(0), Arc::from("live"))));
+        }
+
+        // Single-primed root reads (`v'.f` and `v'["f"]`) match only `is_primed_var_field_read`.
+        for expr in [&primed_dot, &primed_bracket] {
+            assert!(!is_var_field_read(expr, Some(VarId(0)), "live"));
+            assert!(extract_var_field_read(expr).is_none());
+            assert!(is_primed_var_field_read(expr, VarId(0), "live"));
+            assert!(!is_primed_var_field_read(expr, VarId(1), "live"));
+            assert!(!is_primed_var_field_read(expr, VarId(0), "dead"));
+        }
+
+        // Scalar (depth 0), deeper paths (depth 2), non-string or multi-arg keys, outer/double primes,
+        // `TLCEval` wrappers, and computed roots are rejected by all three helpers.
+        let rejected = [
+            var(0),
+            prime(var(0)),
+            field(field(var(0), "a"), "live"),
+            field(idx(var(0), vec![ex(ExprKind::Local(LocalId(0)))]), "live"),
+            idx(var(0), vec![str_lit("live"), str_lit("extra")]),
+            idx(var(0), vec![ex(ExprKind::Local(LocalId(0)))]),
+            idx(var(0), vec![prime(var(1))]),
+            prime(dot.clone()),
+            prime(bracket.clone()),
+            field(prime(prime(var(0))), "live"),
+            idx(prime(prime(var(0))), vec![str_lit("live")]),
+            tlc_eval(dot),
+            field(tlc_eval(var(0)), "live"),
+            idx(var(0), vec![tlc_eval(str_lit("live"))]),
+            tlc_eval(primed_dot),
+            field(prime(tlc_eval(var(0))), "live"),
+            field(ex(ExprKind::Local(LocalId(0))), "live"),
+            field(ex(ExprKind::Record(vec![("live".into(), ex(ExprKind::Num(0)))])), "live"),
+        ];
+        for expr in &rejected {
+            assert!(!is_var_field_read(expr, Some(VarId(0)), "live"), "is_var_field_read must reject {expr:?}");
+            assert!(!is_primed_var_field_read(expr, VarId(0), "live"), "is_primed_var_field_read must reject {expr:?}");
+            assert!(extract_var_field_read(expr).is_none(), "extract_var_field_read must reject {expr:?}");
+        }
+    }
 }
