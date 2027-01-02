@@ -54,8 +54,10 @@ Options shared with TLC (same names and meaning):
                        counterexample to FILE as TLC does (JSON, or a TLA+
                        module defining CounterExample); may be repeated
   -view                show the states of a counterexample and of -dump
-                       through the configuration's VIEW (unless an ALIAS
-                       is configured, which TLC evaluates first)
+                       through the configuration's VIEW; in a counterexample
+                       a successfully rendered ALIAS takes precedence (TLC
+                       evaluates the ALIAS first), and -dump ignores ALIAS
+                       even when it resolves
   -difftrace           show only the fields of a counterexample state that
                        differ from the preceding state (State 1 is shown in
                        full); in -dump dot, the node label is the diff and

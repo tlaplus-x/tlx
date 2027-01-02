@@ -34,7 +34,8 @@ pub(crate) struct Args {
     /// `-nowarning`: no warnings.
     pub(crate) nowarning: bool,
     /// `-view`: show counterexample and `-dump` states through the `.cfg`
-    /// `VIEW` (unless an `ALIAS` is configured).
+    /// `VIEW`; in a counterexample a successfully rendered `ALIAS` takes
+    /// precedence (TLC evaluates the ALIAS first), while `-dump` ignores it.
     pub(crate) view: bool,
     /// `-difftrace`: show only the state fields that changed in a trace
     /// (and in `-dump dot` labels).

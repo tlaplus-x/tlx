@@ -220,7 +220,7 @@ pub struct InterpModel {
     /// stay O(1)).
     reduction_pipeline: Arc<ReductionPipeline>,
     /// ALIAS: error-trace states are displayed as this record.
-    alias: Option<Expr>,
+    alias: Option<AliasTarget>,
     /// POSTCONDITIONs (name, definition), checked after model checking.
     postconditions: Vec<(String, DefId)>,
     /// `_POSSIBLE` predicates and whether each was witnessed, shared by the
@@ -238,6 +238,17 @@ pub struct InterpModel {
     /// factors of `install_augmented_symmetry`), checked at sampled expanded
     /// states under `TLX_SYMMETRY_PARANOID`.
     claim: Option<Arc<Claim>>,
+}
+
+/// The configuration's ALIAS reference: resolved to its 0-ary definition
+/// application, or unresolved when the spec does not define the named
+/// target. An unresolved reference still keeps the ALIAS configured for
+/// conservative optimization guards and falls back to the normal trace
+/// presentation.
+#[derive(Clone)]
+enum AliasTarget {
+    Resolved(Expr),
+    Unresolved,
 }
 
 /// A `_POSSIBLE` predicate: TLC (SpecProcessor.processConfigPossible) tracks
@@ -294,14 +305,21 @@ fn subst_target<'a>(ip: &'a Interp, name: &str) -> Option<&'a str> {
 }
 
 /// A 0-ary use of the root definition `name` named by the cfg (after applying
-/// a `<-` substitution, if any).
-fn def_ref(ip: &Interp, name: &str) -> EResult<Expr> {
+/// a `<-` substitution, if any), or `None` when the spec does not define the
+/// target.
+fn optional_def_ref(ip: &Interp, name: &str) -> Option<Expr> {
     let target = subst_target(ip, name).unwrap_or(name);
-    let d = ip.root_def(target).ok_or_else(|| {
-        EvalError::config(ConfigErrorKind::ConfigGeneral, format!("The configuration refers to `{name}`, which is not defined by the spec"))
-    })?;
+    let d = ip.root_def(target)?;
     let span = ip.prog.defs[d.idx()].span;
-    Ok(Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: Vec::new() }, span))
+    Some(Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: Vec::new() }, span))
+}
+
+/// A required 0-ary use of the root definition `name` named by the cfg
+/// (after applying a `<-` substitution, if any).
+fn def_ref(ip: &Interp, name: &str) -> EResult<Expr> {
+    optional_def_ref(ip, name).ok_or_else(|| {
+        EvalError::config(ConfigErrorKind::ConfigGeneral, format!("The configuration refers to `{name}`, which is not defined by the spec"))
+    })
 }
 
 fn def_refs(ip: &Interp, names: &[String]) -> EResult<Vec<Expr>> {
@@ -548,7 +566,10 @@ impl InterpModel {
         } else if !live.is_empty() {
             live.label_actions(&ip, &actions);
         }
-        let alias = cfg.alias.as_ref().map(|n| def_ref(&ip, n)).transpose()?;
+        let alias = cfg.alias.as_ref().map(|n| match optional_def_ref(&ip, n) {
+            Some(e) => AliasTarget::Resolved(e),
+            None => AliasTarget::Unresolved,
+        });
         let mut postconditions = cfg
             .postconditions
             .iter()
