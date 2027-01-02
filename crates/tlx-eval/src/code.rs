@@ -695,7 +695,7 @@ impl Interp {
                 }
             }
             Node::Let(defs, body) => {
-                let (env2, _frame) = self.let_env(defs, env);
+                let (env2, _frame) = self.let_env(defs, env, cx);
                 self.exec(body, &env2, cx)?
             }
             Node::SetEnum(cs) => Value::set_literal(cs.iter().map(|x| self.exec(x, env, cx)).collect::<EResult<Vec<_>>>()?)?,

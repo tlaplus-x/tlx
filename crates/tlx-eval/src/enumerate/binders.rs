@@ -372,7 +372,10 @@ impl<'a> Enumerator<'a> {
 
     /// `LET d IN e`: enumerate `e` in the extended environment.
     pub(super) fn let_expr(&mut self, defs: &[DefId], body: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
-        let (env2, _frame) = self.ip.let_env(defs, env);
+        let (env2, _frame) = {
+            let cx = self.cx();
+            self.ip.let_env(defs, env, &cx)
+        };
         self.go(body, &env2, k)
     }
 

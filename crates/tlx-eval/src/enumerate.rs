@@ -1431,7 +1431,10 @@ impl<'a> Enumerator<'a> {
                 None => self.unchanged_eval(e, env, k),
             },
             ExprKind::Let { defs, body } => {
-                let (env2, _frame) = ip.let_env(defs, env);
+                let (env2, _frame) = {
+                    let cx = self.cx();
+                    ip.let_env(defs, env, &cx)
+                };
                 self.unchanged(body, &env2, k)
             }
             _ => self.unchanged_eval(e, env, k),

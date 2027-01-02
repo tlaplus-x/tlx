@@ -878,13 +878,27 @@ fn ctx_memo_and_level_predicates() {
     let next = [Some(Value::Int(1))];
     let state = Ctx::state(&s0, 4);
     let action = Ctx::action(&s0, &next, 4);
+    assert!(Ctx::NONE.can_memo_unprimed_env());
+    assert!(Ctx::NONE.can_read_fixed_let());
     assert!(state.can_memo_unprimed_env());
+    assert!(state.can_read_fixed_let());
     assert!(action.can_memo_unprimed_env());
+    assert!(action.can_read_fixed_let());
     assert!(!action.primed().can_memo_unprimed_env(), "a primed context does not reuse outer environment memos");
+    assert!(!action.primed().can_read_fixed_let(), "a primed context does not reuse unprimed fixed LET values");
     let origin = StateOrigin { s0: StateRef::Partial(&next), level: 4, shifted: true };
-    assert!(!Ctx::action_origin(origin, &next).can_memo_unprimed_env(), "a shifted context does not reuse outer environment memos");
+    let shifted = Ctx::action_origin(origin, &next);
+    assert!(!shifted.can_memo_unprimed_env(), "a shifted context does not reuse outer environment memos");
+    assert!(!shifted.can_read_fixed_let(), "a shifted context does not reuse unshifted fixed LET values");
 
-    assert_eq!(Ctx::init(&next).tlc_level(), 0);
+    let init = Ctx::init(&next);
+    let init_framed = Ctx::init_in_frame(&next, 42);
+    assert!(!init.can_memo_unprimed_env(), "partial Init must not reuse unkeyed LetFrame caches");
+    assert!(!init_framed.can_memo_unprimed_env(), "framed Init must not reuse unkeyed LetFrame caches");
+    assert!(init.can_read_fixed_let(), "unshifted Init preserves fixed compiler-owned LetCell::Owned bindings");
+    assert!(init_framed.can_read_fixed_let());
+
+    assert_eq!(init.tlc_level(), 0);
     assert_eq!(action.tlc_level(), 4);
     assert_eq!(action.primed().tlc_level(), 5);
 }
@@ -910,6 +924,7 @@ fn snap_round_trips_the_context_valuation() {
     assert!(!back.is_init());
     assert!(back.keep_lazy());
     assert!(!back.can_memo_unprimed_env(), "shifted survives the snapshot");
+    assert!(!back.can_read_fixed_let(), "primed/shifted survives the snapshot");
     assert_eq!(back.tlc_level(), 3);
     assert_eq!(back.state_frame_id(), cx.state_frame_id(), "the frame identity survives");
     assert!(back.state_memo().is_none(), "the snapshot clears the definition cache");
@@ -919,6 +934,8 @@ fn snap_round_trips_the_context_valuation() {
     let init = init_snap.ctx();
     assert!(init.is_init());
     assert!(!init.is_primed());
+    assert!(!init.can_memo_unprimed_env(), "Init policy survives the snapshot");
+    assert!(init.can_read_fixed_let());
     assert_eq!(init.tlc_level(), 0);
     assert_eq!(init.trace_state().and_then(|s| s.get(0)), Some(&Value::Int(7)));
     assert_eq!(init.trace_state().and_then(|s| s.get(1)), None);
@@ -1056,5 +1073,267 @@ fn keep_lazy_operator_args_defer_forcing_and_share_forwarded_thunks() {
 
         drop(ip);
         assert_eq!(weak_ip.strong_count(), 0, "paranoid={paranoid}: shared ThunkMemo must not retain Arc<Interp>");
+    }
+}
+
+#[test]
+fn let_cell_get_in_enforces_context_and_frame_identity() {
+    use crate::env::{LetCell, LetFrameBlock, LetScope};
+
+    let s0 = [Value::Int(10)];
+    let partial = [Some(Value::Int(20))];
+    let state_cx = Ctx::state(&s0, 0);
+    let action_cx = Ctx::action(&s0, &partial, 0);
+    let primed_cx = action_cx.primed();
+    let shifted_cx = Ctx::action_origin(StateOrigin { s0: StateRef::Partial(&partial), level: 0, shifted: true }, &partial);
+    let init_a = Ctx::init(&partial);
+    let init_b = Ctx::init(&partial);
+    assert_ne!(init_a.state_frame_id(), init_b.state_frame_id());
+
+    let owned = LetCell::with_value(Value::Int(99));
+    assert!(owned.get_in(&Ctx::NONE).is_some());
+    assert!(owned.get_in(&state_cx).is_some());
+    assert!(owned.get_in(&action_cx).is_some());
+    assert!(owned.get_in(&init_a).is_some(), "unshifted Init keeps LetCell::Owned");
+    assert!(owned.get_in(&primed_cx).is_none(), "primed bypasses LetCell::Owned");
+    assert!(owned.get_in(&shifted_cx).is_none(), "shifted bypasses LetCell::Owned");
+
+    let unprimed_block = Arc::new(LetFrameBlock::new(LetScope::UnprimedEnv, 1));
+    let unprimed_cell = LetCell::Frame(Arc::downgrade(&unprimed_block), 0);
+    assert!(unprimed_cell.get_in(&Ctx::NONE).is_some());
+    assert!(unprimed_cell.get_in(&state_cx).is_some());
+    assert!(unprimed_cell.get_in(&action_cx).is_some());
+    assert!(unprimed_cell.get_in(&init_a).is_none(), "Init rejects UnprimedEnv LetCell::Frame");
+    assert!(unprimed_cell.get_in(&primed_cx).is_none());
+    assert!(unprimed_cell.get_in(&shifted_cx).is_none());
+    drop(unprimed_block);
+    assert!(unprimed_cell.get_in(&state_cx).is_none(), "dropped LetFrame invalidates weak Frame cell");
+
+    let init_block = Arc::new(LetFrameBlock::single_strict(LetScope::ExactFrame(init_a.state_frame_id()), Value::Int(7)));
+    let init_cell = LetCell::Frame(Arc::downgrade(&init_block), 0);
+    assert!(init_cell.get_in(&init_a).is_some(), "ExactFrame matches its own Init frame");
+    assert!(init_cell.get_in(&init_a.lazy(true)).is_some(), "ExactFrame preserves KeepLazy within its frame");
+    assert!(init_cell.get_in(&init_b).is_none(), "ExactFrame rejects a different Init frame");
+    assert!(init_cell.get_in(&state_cx).is_none(), "ExactFrame rejects an unrelated state frame");
+    drop(init_block);
+    assert!(init_cell.get_in(&init_a).is_none(), "dropped ExactFrame invalidates weak Frame cell");
+
+    let primed_block = Arc::new(LetFrameBlock::single_strict(LetScope::ExactFrame(primed_cx.state_frame_id()), Value::Int(8)));
+    let primed_cell = LetCell::Frame(Arc::downgrade(&primed_block), 0);
+    assert!(primed_cell.get_in(&primed_cx).is_some(), "ExactFrame matches its own primed frame");
+    assert!(primed_cell.get_in(&action_cx).is_none(), "ExactFrame rejects unprimed action frame");
+
+    let const_block = Arc::new(LetFrameBlock::single_strict(LetScope::ExactFrame(0), Value::Int(9)));
+    let const_cell = LetCell::Frame(Arc::downgrade(&const_block), 0);
+    assert!(const_cell.get_in(&Ctx::NONE).is_some(), "ExactFrame(0) matches Ctx::NONE");
+    assert!(const_cell.get_in(&init_a).is_none(), "ExactFrame(0) never matches Init");
+}
+
+#[test]
+fn init_let_isolates_frame_caches_and_preserves_owned_and_recursive_memo() {
+    use crate::env::{let_cache_key, LetCell};
+
+    let dir = tlx_testkit::TempDir::new("init_let_cache");
+    let path = dir.write(
+        "InitLetCache.tla",
+        "---- MODULE InitLetCache ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x, y\n\
+         InitStrict == LET C == x IN /\\ x \\in {0, 1} /\\ y = C\n\
+         InitLazy == LET C == [k \\in {1, 2} |-> IF k = 1 THEN x ELSE 1 \\div 0] IN /\\ x \\in {0, 1} /\\ y = C[1]\n\
+         InitRec ==\n\
+             LET g[n \\in 0..24] == IF n = 0 THEN x ELSE g[n - 1] + g[n - 1]\n\
+             IN /\\ x \\in {1, 2} /\\ y = g[24]\n\
+         StrictProbe == LET C == x + 10 IN C\n\
+         LazyProbe == LET C == [k \\in {1, 2} |-> IF k = 1 THEN x + 10 ELSE 1 \\div 0] IN C[1]\n\
+         ====\n",
+    );
+
+    let find_let = |prog: &mut tlx_sema::Program, def_name: &str| -> (DefId, DefId) {
+        let Some(RootSymbol::Def(root)) = prog.lookup_root(def_name) else { panic!("missing {def_name}") };
+        let DefKind::Op(body) = &prog.defs[root.idx()].kind else { panic!("expected Op {def_name}") };
+        let ExprKind::Let { defs, .. } = &*body.kind else { panic!("expected Let in {def_name}") };
+        (root, defs[0])
+    };
+
+    for paranoid in [false, true] {
+        let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let (_, strict_c) = find_let(&mut prog, "StrictProbe");
+        let (_, lazy_c) = find_let(&mut prog, "LazyProbe");
+        let Some(RootSymbol::Def(init_strict)) = prog.lookup_root("InitStrict") else { panic!() };
+        let Some(RootSymbol::Def(init_lazy)) = prog.lookup_root("InitLazy") else { panic!() };
+        let Some(RootSymbol::Def(init_rec)) = prog.lookup_root("InitRec") else { panic!() };
+
+        let mut ip = Interp::new(prog, Default::default()).unwrap();
+        Arc::get_mut(&mut ip).expect("unique Interp").paranoid = paranoid;
+        let weak_ip = Arc::downgrade(&ip);
+        assert!(ip.is_let_cacheable(strict_c));
+        assert!(ip.is_let_cacheable(lazy_c));
+
+        // An outer Init `LetFrame` opened at `cx_entry` is neither read nor
+        // populated at later `Init` frames (`cx0`, `cx1`) after `s1` mutates,
+        // in strict (`call_def_cached`) or `KeepLazy` (`call_def_keep_lazy`) mode.
+        let s_empty = [None, None];
+        let cx_entry = Ctx::init(&s_empty);
+        let (frame_env, _frame) = ip.let_env(&[strict_c, lazy_c], &Env::default(), &cx_entry);
+        let s_x0 = [Some(Value::Int(0)), None];
+        let s_x1 = [Some(Value::Int(1)), None];
+        let cx0 = Ctx::init(&s_x0);
+        let cx1 = Ctx::init(&s_x1);
+
+        assert_eq!(ip.call_def(strict_c, &frame_env, &cx0, Span::default()).unwrap(), Value::Int(10));
+        assert_eq!(ip.call_def(strict_c, &frame_env, &cx1, Span::default()).unwrap(), Value::Int(11));
+        let Some(Binding::LetCache(strict_cell)) = frame_env.lookup(let_cache_key(strict_c)) else { panic!() };
+        assert!(strict_cell.get().unwrap().get().is_none(), "Init must not publish into an earlier LetFrame strict slot");
+
+        let f0 = ip.call_def(lazy_c, &frame_env, &cx0.lazy(true), Span::default()).unwrap();
+        let f1 = ip.call_def(lazy_c, &frame_env, &cx1.lazy(true), Span::default()).unwrap();
+        assert_eq!(tlx_value::ops::apply(&f0, &Value::Int(1)).unwrap(), Value::Int(10));
+        assert_eq!(tlx_value::ops::apply(&f1, &Value::Int(1)).unwrap(), Value::Int(11));
+        let Some(Binding::LetCache(lazy_cell)) = frame_env.lookup(let_cache_key(lazy_c)) else { panic!() };
+        assert!(lazy_cell.get().unwrap().get_lazy().is_none(), "Init must not publish into an earlier LetFrame lazy slot");
+
+        // Within the exact same Init `state_frame_id` (`cx0`), a fresh local
+        // `LetFrame` DOES populate and share while remaining isolated from `cx1`.
+        let (same_env, _same_frame) = ip.let_env(&[strict_c], &Env::default(), &cx0);
+        assert_eq!(ip.call_def(strict_c, &same_env, &cx0, Span::default()).unwrap(), Value::Int(10));
+        let Some(Binding::LetCache(same_cell)) = same_env.lookup(let_cache_key(strict_c)) else { panic!() };
+        assert_eq!(same_cell.get().unwrap().get(), Some(&Value::Int(10)), "same-frame Init LET shares within its valuation");
+        assert_eq!(ip.call_def(strict_c, &same_env, &cx1, Span::default()).unwrap(), Value::Int(11));
+
+        // Precomputed `LetCell::Owned` IS honored in unshifted Init (strict & KeepLazy)
+        // and bypassed under primed/shifted contexts.
+        let owned_env = Env::default().bind(let_cache_key(strict_c), Binding::LetCache(LetCell::with_value(Value::Int(77))));
+        assert_eq!(ip.call_def(strict_c, &owned_env, &cx0, Span::default()).unwrap(), Value::Int(77));
+        assert_eq!(ip.call_def(strict_c, &owned_env, &cx0.lazy(true), Span::default()).unwrap(), Value::Int(77));
+        let act_s0 = [Value::Int(5), Value::Int(0)];
+        let act_s1 = [Some(Value::Int(6)), Some(Value::Int(0))];
+        assert_eq!(ip.call_def(strict_c, &owned_env, &Ctx::action(&act_s0, &act_s1, 0).primed(), Span::default()).unwrap(), Value::Int(16));
+
+        // Stable `Ctx::state` uses `LetScope::UnprimedEnv` and shares across `LetFrame`.
+        let stable_cx = Ctx::state(&act_s0, 0);
+        let (stable_env, _stable_frame) = ip.let_env(&[strict_c], &Env::default(), &stable_cx);
+        assert_eq!(ip.call_def(strict_c, &stable_env, &stable_cx, Span::default()).unwrap(), Value::Int(15));
+        let Some(Binding::LetCache(stable_cell)) = stable_env.lookup(let_cache_key(strict_c)) else { panic!() };
+        assert_eq!(stable_cell.get().unwrap().get(), Some(&Value::Int(15)));
+
+        // Full `Enumerator` Init runs for strict, KeepLazy partial function, and
+        // O(N) memoized recursive LET function (2^24 scale confirms linear memoization).
+        let enum_init = |def: DefId| -> Vec<Vec<Value>> {
+            let DefKind::Op(body) = &ip.prog.defs[def.idx()].kind else { panic!() };
+            let mut out = Vec::new();
+            {
+                let mut emit = |s: &[Option<Value>]| {
+                    out.push(s.iter().map(|v| v.clone().unwrap()).collect());
+                    Ok(true)
+                };
+                let mut en = crate::enumerate::Enumerator::new(&ip, None, &mut emit);
+                en.run(body, &Env::default()).unwrap();
+            }
+            out
+        };
+        assert_eq!(
+            enum_init(init_strict),
+            vec![vec![Value::Int(0), Value::Int(0)], vec![Value::Int(1), Value::Int(1)]],
+            "paranoid={paranoid}: InitStrict"
+        );
+        assert_eq!(
+            enum_init(init_lazy),
+            vec![vec![Value::Int(0), Value::Int(0)], vec![Value::Int(1), Value::Int(1)]],
+            "paranoid={paranoid}: InitLazy"
+        );
+        assert_eq!(
+            enum_init(init_rec),
+            vec![vec![Value::Int(1), Value::Int(1 << 24)], vec![Value::Int(2), Value::Int(2 << 24)]],
+            "paranoid={paranoid}: InitRec"
+        );
+
+        drop(frame_env);
+        drop(_frame);
+        drop(same_env);
+        drop(_same_frame);
+        drop(stable_env);
+        drop(_stable_frame);
+        drop(owned_env);
+        drop(f0);
+        drop(f1);
+        drop(ip);
+        assert_eq!(weak_ip.strong_count(), 0, "paranoid={paranoid}: Init LET caches must not retain Arc<Interp>");
+    }
+}
+
+#[test]
+fn init_expression_local_let_stays_linear_under_recursive_operator() {
+    let dir = tlx_testkit::TempDir::new("init_let_linear_fold");
+    let path = dir.write(
+        "InitLetLinearFold.tla",
+        "---- MODULE InitLetLinearFold ----\n\
+         EXTENDS Naturals\n\
+         VARIABLES x, y\n\
+         RECURSIVE Stats(_)\n\
+         Stats(i) ==\n\
+             IF i = 0 THEN [total |-> 0, squares |-> 0]\n\
+             ELSE LET prev == Stats(i - 1)\n\
+                  IN [total |-> prev.total + x[i], squares |-> prev.squares + x[i] * x[i]]\n\
+         Init == x = [j \\in 1..32 |-> j] /\\ y = Stats(32)\n\
+         InitBranch == x \\in {[j \\in 1..32 |-> j], [j \\in 1..32 |-> 2 * j]} /\\ y = Stats(32)\n\
+         NextPrimed == x' = [j \\in 1..32 |-> j] /\\ y' = Stats(32)'\n\
+         ====\n",
+    );
+
+    let rec = |total: i64, squares: i64| {
+        Value::record(vec![(tlx_value::Sym::new("total"), Value::Int(total)), (tlx_value::Sym::new("squares"), Value::Int(squares))])
+    };
+
+    for paranoid in [false, true] {
+        let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let Some(RootSymbol::Def(init_def)) = prog.lookup_root("Init") else { panic!() };
+        let Some(RootSymbol::Def(branch_def)) = prog.lookup_root("InitBranch") else { panic!() };
+        let Some(RootSymbol::Def(primed_def)) = prog.lookup_root("NextPrimed") else { panic!() };
+
+        let mut ip = Interp::new(prog, Default::default()).unwrap();
+        Arc::get_mut(&mut ip).expect("unique Interp").paranoid = paranoid;
+
+        let run_init = |def: DefId, fuel: Option<u64>| -> Vec<Value> {
+            let DefKind::Op(body) = &ip.prog.defs[def.idx()].kind else { panic!() };
+            let mut ys = Vec::new();
+            let mut exec = || {
+                let mut emit = |s: &[Option<Value>]| {
+                    ys.push(s[1].clone().unwrap());
+                    Ok(true)
+                };
+                let mut en = crate::enumerate::Enumerator::new(&ip, None, &mut emit);
+                en.run(body, &Env::default())
+            };
+            match fuel {
+                Some(limit) => ip.with_eval_fuel(limit, exec).expect("must stay linear within fuel budget"),
+                None => exec().expect("unfueled execution"),
+            };
+            ys
+        };
+
+        let want_one = vec![rec(528, 11440)];
+        let want_two = vec![rec(528, 11440), rec(1056, 45760)];
+
+        // Bounded fuel exercises `eval_tree` (`eval.rs:412`): without same-frame
+        // LET sharing, `Stats(32)` takes O(2^32) and exhausts any small budget.
+        assert_eq!(run_init(init_def, Some(5_000)), want_one, "paranoid={paranoid}: fueled Stats(32)");
+        assert_eq!(run_init(init_def, None), want_one, "paranoid={paranoid}: fast-path Stats(32)");
+        assert_eq!(run_init(branch_def, Some(10_000)), want_two, "paranoid={paranoid}: branching fueled Stats(32)");
+
+        // Primed expression-local `LET` also shares within its primed `state_frame_id`.
+        let DefKind::Op(primed_body) = &ip.prog.defs[primed_def.idx()].kind else { panic!() };
+        let s0 = vec![Value::Int(0), Value::Int(0)];
+        let mut primed_ys = Vec::new();
+        ip.with_eval_fuel(5_000, || {
+            let mut emit = |s: &[Option<Value>]| {
+                primed_ys.push(s[1].clone().unwrap());
+                Ok(true)
+            };
+            let mut en = crate::enumerate::Enumerator::new(&ip, Some(StateOrigin::full(&s0, 0)), &mut emit);
+            en.run(primed_body, &Env::default())
+        })
+        .expect("primed Stats(32)' must stay linear within fuel budget");
+        assert_eq!(primed_ys, want_one, "paranoid={paranoid}: primed Stats(32)'");
     }
 }
