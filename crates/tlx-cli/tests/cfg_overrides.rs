@@ -2,11 +2,25 @@
 //! arity checks, and evaluator static analysis (S-2, S-4, S-5, E-4, E-8).
 
 fn run_spec(tag: &str, name: &str, tla: &str, cfg: &str, extra_args: &[&str]) -> (i32, String, String) {
+    run_spec_files(tlx_testkit::tlx!(), tag, name, &[(&format!("{name}.tla"), tla)], cfg, extra_args, &[])
+}
+
+fn run_spec_files(
+    mut cmd: tlx_testkit::cli::Tlx,
+    tag: &str,
+    name: &str,
+    files: &[(&str, &str)],
+    cfg: &str,
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+) -> (i32, String, String) {
     let dir = tlx_testkit::TempDir::new(tag);
-    let tla_path = dir.write(&format!("{name}.tla"), tla);
+    for (fname, body) in files {
+        dir.write(fname, body);
+    }
+    let tla_path = dir.join(format!("{name}.tla"));
     let _cfg_path = dir.write(&format!("{name}.cfg"), cfg);
-    let mut cmd = tlx_testkit::tlx!();
-    cmd.arg("check").arg(&tla_path).args(extra_args);
+    cmd.arg("check").arg(&tla_path).args(extra_args).envs(envs.iter().copied()).dir(&dir);
     let out = cmd.run();
     (out.code, out.stdout, out.stderr)
 }
@@ -293,4 +307,183 @@ Inv == \A n \in Nodes : state[n] <= Limit + 1
     assert_eq!(distinct("interp-noautosym"), base, "projection-only -optimize changed the distinct count: {counts:?}");
     assert_eq!(distinct("interp"), 10, "expected 10 S_2 orbits of 0..3 x 0..3 under Ok <- Bound: {counts:?}");
     assert_eq!(distinct("compiled"), 10, "compiled -optimize must match interp symmetry-reduced count: {counts:?}");
+}
+
+#[test]
+fn cfg_subst_targets_match_across_modes_and_backends() {
+    let sub = r#"---- MODULE SubMod ----
+SubVal == 1
+SubUse == SubVal
+====
+"#;
+    let imp = r#"---- MODULE ImpMod ----
+ImpBase == 10
+====
+"#;
+    let root = r#"---- MODULE SubstMatrix ----
+EXTENDS Naturals, SubMod
+INSTANCE ImpMod
+CONSTANTS C, AliasC, BinOp(_, _), NullAlias
+VARIABLE x
+S == INSTANCE SubMod
+AltVal == 2
+AltAdd(a, b) == a + b + 1
+Init == x = C + AliasC + NullAlias + S!SubVal + S!SubUse
+Next == x < 28 /\ x' = BinOp(x, 1)
+InvPlain == x \in {23, 25, 27, 29}
+InvScoped == x \in {24, 26, 28}
+====
+"#;
+    let files = [("SubMod.tla", sub), ("ImpMod.tla", imp), ("SubstMatrix.tla", root)];
+
+    // Duplicate assignment (`C = 1` then `C = 5`), renamed alias from plain assigned constant
+    // (`AliasC <- C`), parameterized redirect executed in Next (`BinOp <- AltAdd`), imported
+    // nullary redirect (`NullAlias <- ImpBase`), and plain D-23 redirect (`SubVal <- AltVal`:
+    // S!SubVal = 1, S!SubUse = 2). Trajectory: 23 -> 25 -> 27 -> 29 (4 distinct states).
+    let plain_cfg = "\
+CONSTANT C = 1
+CONSTANT C = 5
+CONSTANT AliasC <- C
+CONSTANT BinOp <- AltAdd
+CONSTANT NullAlias <- ImpBase
+CONSTANT SubVal <- AltVal
+INIT Init
+NEXT Next
+INVARIANT InvPlain
+CHECK_DEADLOCK FALSE
+";
+    // Same, with module-scoped `SubVal <- [SubMod] AltVal` overriding S!SubVal as well:
+    // Trajectory: 24 -> 26 -> 28 (3 distinct states).
+    let scoped_cfg = "\
+CONSTANT C = 1
+CONSTANT C = 5
+CONSTANT AliasC <- C
+CONSTANT BinOp <- AltAdd
+CONSTANT NullAlias <- ImpBase
+CONSTANT SubVal <- [SubMod] AltVal
+INIT Init
+NEXT Next
+INVARIANT InvScoped
+CHECK_DEADLOCK FALSE
+";
+
+    // Exercise interpreter, interpreter probe (`compile`), forced compiled execution across
+    // closure/JIT/C (`TLX_PRERUN_REUSE=0`), paranoid cross-checking, and explicit non-reuse.
+    let backends: &[(&str, &[&str], &[(&str, &str)], Option<&str>)] = &[
+        ("interp", &["-interp"], &[], None),
+        ("compile", &["-compile"], &[("TLX_PROBE_MS", "1000")], Some("compile: interpreter probe:")),
+        ("closure", &["-compile"], &[("TLX_NO_NATIVE", "1"), ("TLX_PRERUN_REUSE", "0")], Some("1/1 actions lowered")),
+        (
+            "jit",
+            &["-compile"],
+            &[("TLX_JIT", "only"), ("TLX_JIT_VERIFY", "1"), ("TLX_PRERUN_REUSE", "0")],
+            Some("compile: native code: 1/1 actions, 1/1 invariants, Init"),
+        ),
+        (
+            "c-sync",
+            &["-compile"],
+            &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1"), ("TLX_PRERUN_REUSE", "0")],
+            Some("compile: native code: 1/1 actions, 1/1 invariants, Init"),
+        ),
+        ("paranoid", &["-compile"], &[("TLX_PARANOID", "1")], Some("compile: native code: 1/1 actions, 1/1 invariants, Init")),
+        ("no-prerun-reuse", &["-compile"], &[("TLX_PRERUN_REUSE", "0")], Some("compile: native code: 1/1 actions, 1/1 invariants, Init")),
+    ];
+
+    for (case_name, cfg, expected_states) in [("plain", plain_cfg, 4usize), ("scoped", scoped_cfg, 3usize)] {
+        for (mode_name, mode_args) in [("tlc", &["-tlc", "-workers", "1"][..]), ("default", &["-workers", "1"][..])] {
+            for (backend_name, tier_args, envs, expected_exec) in backends {
+                let mut args: Vec<&str> = Vec::new();
+                args.extend_from_slice(mode_args);
+                args.extend_from_slice(tier_args);
+                let (code, stdout, stderr) = run_spec_files(
+                    tlx_testkit::tlx_default!(),
+                    &format!("subst-matrix-{case_name}-{mode_name}-{backend_name}"),
+                    "SubstMatrix",
+                    &files,
+                    cfg,
+                    &args,
+                    envs,
+                );
+                assert_eq!(code, 0, "{case_name}/{mode_name}/{backend_name}: stdout={stdout}\nstderr={stderr}");
+                if let Some(marker) = expected_exec {
+                    assert!(
+                        stdout.contains(marker),
+                        "{case_name}/{mode_name}/{backend_name}: expected execution marker {marker:?} in stdout={stdout}"
+                    );
+                }
+                if mode_name == "tlc" {
+                    assert!(
+                        !stdout.contains("Optimizations:"),
+                        "{case_name}/{mode_name}/{backend_name}: unexpected default opt line in stdout={stdout}"
+                    );
+                    let expected_counts = format!("{expected_states} states generated, {expected_states} distinct states found");
+                    let expected_depth = format!("The depth of the complete state graph search is {expected_states}.");
+                    assert!(stdout.contains(&expected_counts), "{case_name}/{mode_name}/{backend_name}: stdout={stdout}");
+                    assert!(stdout.contains(&expected_depth), "{case_name}/{mode_name}/{backend_name}: stdout={stdout}");
+                } else {
+                    assert!(
+                        stdout.contains("Optimizations:"),
+                        "{case_name}/{mode_name}/{backend_name}: expected default-mode optimization line in stdout={stdout}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cfg_subst_validation_rejects_missing_module_chaining_and_arity() {
+    let sub = r#"---- MODULE SubMod ----
+EXTENDS Naturals
+SubNull == 1
+SubOther == 2
+SubBin(a, b) == a + b
+====
+"#;
+    let root = r#"---- MODULE SubstErrors ----
+EXTENDS Naturals, SubMod
+CONSTANTS C, D, BinC(_, _)
+VARIABLE x
+AltNull == 10
+AltBin(a, b) == a + b
+Init == x = SubNull
+Next == UNCHANGED x
+====
+"#;
+    let files = [("SubMod.tla", sub), ("SubstErrors.tla", root)];
+
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "missing-mod",
+            "CONSTANT C = 1\nCONSTANT D = 2\nCONSTANT BinC <- AltBin\nCONSTANT SubNull <- [NoSuchMod] AltNull\nINIT Init\nNEXT Next\n",
+            "NoSuchMod",
+        ),
+        (
+            "plain-chain",
+            "CONSTANT C <- D\nCONSTANT D <- AltNull\nCONSTANT BinC <- AltBin\nINIT Init\nNEXT Next\n",
+            "after already appearing",
+        ),
+        (
+            "scoped-chain",
+            "CONSTANT C = 1\nCONSTANT D = 2\nCONSTANT BinC <- AltBin\nCONSTANT SubNull <- [SubMod] SubOther\nCONSTANT SubOther <- [SubMod] AltNull\nINIT Init\nNEXT Next\n",
+            "after already appearing",
+        ),
+        (
+            "scoped-arity",
+            "CONSTANT C = 1\nCONSTANT D = 2\nCONSTANT BinC <- AltBin\nCONSTANT SubBin <- [SubMod] AltNull\nINIT Init\nNEXT Next\n",
+            "different number of arguments",
+        ),
+        (
+            "unknown-rhs",
+            "CONSTANT C <- MissingRhs\nCONSTANT D = 2\nCONSTANT BinC <- AltBin\nINIT Init\nNEXT Next\n",
+            "MissingRhs",
+        ),
+    ];
+
+    for (tag, cfg, needle) in cases {
+        let (code, stdout, stderr) =
+            run_spec_files(tlx_testkit::tlx!(), &format!("subst-err-{tag}"), "SubstErrors", &files, cfg, &["-tlc"], &[]);
+        assert_eq!(code, 151, "{tag}: stdout={stdout}\nstderr={stderr}");
+        assert!(stdout.contains(needle) || stderr.contains(needle), "{tag}: expected {needle:?} in stdout={stdout}\nstderr={stderr}");
+    }
 }

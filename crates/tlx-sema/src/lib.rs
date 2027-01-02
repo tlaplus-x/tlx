@@ -9,4 +9,4 @@ pub mod source;
 pub mod visit;
 
 pub use literals::BadLiteral;
-pub use resolve::{CfgLevelError, CfgNameError, CfgSubstError, ModuleOrigin, Program, SemaError, SourceFile};
+pub use resolve::{CfgLevelError, CfgNameError, CfgRhs, CfgSubstError, ModuleOrigin, Program, SemaError, SourceFile};
