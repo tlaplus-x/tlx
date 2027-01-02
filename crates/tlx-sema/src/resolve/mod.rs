@@ -46,7 +46,7 @@ use tlx_front::ast::{self, FileId, Span};
 
 use crate::hir::*;
 pub use crate::source::ModuleOrigin;
-pub use cfg_check::{CfgNameError, CfgSubstError};
+pub use cfg_check::{CfgNameError, CfgRhs, CfgSubstError};
 pub use level::CfgLevelError;
 use subexpr::SelKey;
 

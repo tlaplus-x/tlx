@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use tlx_front::ast::FileId;
 use tlx_front::cfg::{CfgValue, Config, ConstBinding};
 use tlx_sema::hir::*;
-use tlx_sema::Program;
+use tlx_sema::{CfgRhs, Program};
 use tlx_value::{Sym, Value};
 
 use super::ConstVal;
@@ -127,17 +127,20 @@ pub(super) fn bind_cfg(prog: &mut Program, cfg: &Config) -> EResult<CfgBindings>
     }
     for b in &cfg.constants {
         let ConstBinding::Subst { name, op, module } = b else { continue };
-        if let (Some(RootSymbol::Const(c)), None) = (prog.lookup_root(op), module) {
-            // `C <- D` for a constant D: C takes D's binding.
-            match out.consts[c.idx()].clone() {
-                Some(ConstVal::Value(v)) => bind_value(prog, &mut out, name, v, None),
-                Some(ConstVal::Def(t) | ConstVal::Op(OpRef::Def(t))) => bind_subst(prog, &mut out, name, t, None)?,
-                _ => return Err(EvalError::new(format!("cfg: the constant `{op}` substituted for `{name}` has no value"))),
+        match (prog.cfg_rhs(cfg, op), module.as_deref()) {
+            (Some(CfgRhs::Const { id: c, .. }), None) => {
+                // `C <- D` for a constant D: C takes D's binding.
+                match out.consts[c.idx()].clone() {
+                    Some(ConstVal::Value(v)) => bind_value(prog, &mut out, name, v, None),
+                    Some(ConstVal::Def(t) | ConstVal::Op(OpRef::Def(t))) => bind_subst(prog, &mut out, name, t, None)?,
+                    _ => return Err(EvalError::new(format!("cfg: the constant `{op}` substituted for `{name}` has no value"))),
+                }
             }
-            continue;
+            (Some(CfgRhs::Def(target)), module) => bind_subst(prog, &mut out, name, target, module)?,
+            (Some(CfgRhs::Const { .. }), Some(_)) | (None, _) => {
+                return Err(EvalError::new(format!("cfg: `{op}` is not a definition of the spec")));
+            }
         }
-        let target = lookup_def(prog, op)?;
-        bind_subst(prog, &mut out, name, target, module.as_deref())?;
     }
     bind_entries(prog, &mut out);
     Ok(out)
@@ -156,13 +159,6 @@ fn bind_entries(prog: &mut Program, out: &mut CfgBindings) {
     }
     for (e, d) in alias {
         out.def_redirect.insert(e, d);
-    }
-}
-
-fn lookup_def(prog: &mut Program, name: &str) -> EResult<DefId> {
-    match prog.lookup_root(name) {
-        Some(RootSymbol::Def(d)) => Ok(d),
-        _ => Err(EvalError::new(format!("cfg: `{name}` is not a definition of the spec"))),
     }
 }
 
@@ -252,4 +248,142 @@ fn bind_subst(prog: &mut Program, out: &mut CfgBindings, name: &str, target: Def
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tlx_front::cfg::parse_cfg;
+
+    fn load_files(tag: &str, root_name: &str, files: &[(&str, &str)]) -> (tlx_testkit::TempDir, Program) {
+        let dir = tlx_testkit::TempDir::new(tag);
+        for (name, src) in files {
+            dir.write(name, src);
+        }
+        let prog = Program::load(&dir.join(root_name), &[]).unwrap();
+        (dir, prog)
+    }
+
+    #[test]
+    fn bind_cfg_preserves_direct_const_aliases_values_and_errors() {
+        let sub = r#"---- MODULE SubMod ----
+SubOp == 1
+====
+"#;
+        let root = r#"---- MODULE DirectCfg ----
+EXTENDS Naturals, SubMod
+CONSTANT C, D, F(_, _), G(_, _)
+VARIABLE x
+S == INSTANCE SubMod
+NullOp == 10
+BinOp(a, b) == a + b
+Init == x = S!SubOp
+Next == UNCHANGED x
+====
+"#;
+        let files = [("SubMod.tla", sub), ("DirectCfg.tla", root)];
+
+        // Duplicate plain assignment + plain constant RHS alias (`C <- D`) + def redirect (`SubOp <- D`).
+        let (_dir, mut prog) = load_files("eval-cfg-plain-val", "DirectCfg.tla", &files);
+        let cfg = parse_cfg("CONSTANT D = 1\nCONSTANT D = 7\nCONSTANT C <- D\nCONSTANT SubOp <- D\n").unwrap();
+        let bound = bind_cfg(&mut prog, &cfg).expect("plain assigned constant RHS");
+        let c_id = match prog.lookup_root("C") {
+            Some(RootSymbol::Const(c)) => c,
+            other => panic!("expected C const, got {other:?}"),
+        };
+        let sub_id = match prog.lookup_root("SubOp") {
+            Some(RootSymbol::Def(d)) => d,
+            other => panic!("expected SubOp def, got {other:?}"),
+        };
+        assert!(matches!(&bound.consts[c_id.idx()], Some(ConstVal::Value(Value::Int(7)))));
+        assert_eq!(bound.def_value.get(&sub_id), Some(&Value::Int(7)));
+
+        // Direct binding of ConstVal::Def and ConstVal::Op aliases without validator pre-rejection
+        // (`D` and `G` have `assigned: false` in CfgRhs, but concrete bindings in `out.consts`).
+        let (_dir, mut prog) = load_files("eval-cfg-direct-alias", "DirectCfg.tla", &files);
+        let cfg = parse_cfg("CONSTANT D <- NullOp\nCONSTANT C <- D\nCONSTANT G <- BinOp\nCONSTANT F <- G\n").unwrap();
+        let bound = bind_cfg(&mut prog, &cfg).expect("direct ConstVal alias binding");
+        let c_id = match prog.lookup_root("C") {
+            Some(RootSymbol::Const(c)) => c,
+            other => panic!("expected C const, got {other:?}"),
+        };
+        let f_id = match prog.lookup_root("F") {
+            Some(RootSymbol::Const(c)) => c,
+            other => panic!("expected F const, got {other:?}"),
+        };
+        let null_id = match prog.lookup_root("NullOp") {
+            Some(RootSymbol::Def(d)) => d,
+            other => panic!("expected NullOp def, got {other:?}"),
+        };
+        let bin_id = match prog.lookup_root("BinOp") {
+            Some(RootSymbol::Def(d)) => d,
+            other => panic!("expected BinOp def, got {other:?}"),
+        };
+        assert!(matches!(bound.consts[c_id.idx()], Some(ConstVal::Def(d)) if d == null_id));
+        assert!(matches!(bound.consts[f_id.idx()], Some(ConstVal::Op(OpRef::Def(d))) if d == bin_id));
+
+        // Unassigned constant RHS and OpValue-overwritten constant RHS preserve concrete out.consts error.
+        for cfg_src in ["CONSTANT C <- D\n", "CONSTANT D = 1\nCONSTANT D(1) = 2\nCONSTANT C <- D\n"] {
+            let (_dir, mut prog) = load_files("eval-cfg-no-val", "DirectCfg.tla", &files);
+            let cfg = parse_cfg(cfg_src).unwrap();
+            let err = bind_cfg(&mut prog, &cfg).err().expect("expected error");
+            assert_eq!(err.message, "cfg: the constant `D` substituted for `C` has no value");
+        }
+
+        // Scoped substitution targeting a constant (even when assigned) or an unknown/variable RHS
+        // preserves the existing lookup error.
+        for (cfg_src, rhs) in [
+            ("CONSTANT D = 1\nCONSTANT SubOp <- [SubMod] D\n", "D"),
+            ("CONSTANT C <- Missing\n", "Missing"),
+            ("CONSTANT SubOp <- [SubMod] Missing\n", "Missing"),
+            ("CONSTANT C <- x\n", "x"),
+        ] {
+            let (_dir, mut prog) = load_files("eval-cfg-not-def", "DirectCfg.tla", &files);
+            let cfg = parse_cfg(cfg_src).unwrap();
+            let err = bind_cfg(&mut prog, &cfg).err().expect("expected error");
+            assert_eq!(err.message, format!("cfg: `{rhs}` is not a definition of the spec"), "cfg: {cfg_src}");
+        }
+    }
+
+    #[test]
+    fn bind_cfg_preserves_d23_instance_entries_and_qualified_overrides() {
+        let sub = r#"---- MODULE SubMod ----
+Val == 1
+Wrap == Val
+====
+"#;
+        let root = r#"---- MODULE D23Cfg ----
+EXTENDS Naturals, SubMod
+VARIABLE x
+S == INSTANCE SubMod
+Two == 2
+Direct == S!Val
+Indirect == S!Wrap
+Init == x = Direct + Indirect
+Next == UNCHANGED x
+====
+"#;
+        let files = [("SubMod.tla", sub), ("D23Cfg.tla", root)];
+
+        let eval_def = |cfg_src: &str, def_name: &str| -> Value {
+            let (_dir, mut prog) = load_files("eval-cfg-d23", "D23Cfg.tla", &files);
+            let target = match prog.lookup_root(def_name) {
+                Some(RootSymbol::Def(d)) => d,
+                other => panic!("expected def {def_name}, got {other:?}"),
+            };
+            let cfg = parse_cfg(cfg_src).unwrap();
+            let ip = crate::interp::Interp::new(prog, cfg).unwrap();
+            ip.eval_def_in_state(target, &[]).unwrap()
+        };
+
+        // Plain `Val <- Two`: `S!Val` keeps its own original body (D-23), while `S!Wrap` sees Two.
+        let plain = "CONSTANT Val <- Two\nINIT Init\nNEXT Next\n";
+        assert_eq!(eval_def(plain, "Direct"), Value::Int(1));
+        assert_eq!(eval_def(plain, "Indirect"), Value::Int(2));
+
+        // Module-scoped `Val <- [SubMod] Two`: overrides both `Val` and `S!Val`.
+        let scoped = "CONSTANT Val <- [SubMod] Two\nINIT Init\nNEXT Next\n";
+        assert_eq!(eval_def(scoped, "Direct"), Value::Int(2));
+        assert_eq!(eval_def(scoped, "Indirect"), Value::Int(2));
+    }
 }

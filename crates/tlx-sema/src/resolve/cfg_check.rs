@@ -3,9 +3,21 @@
 //! These checks mirror TLC's `SpecProcessor` and live here so the core
 //! resolver stays focused on module and definition resolution.
 
-use crate::hir::RootSymbol;
+use crate::hir::{ConstId, DefId, RootSymbol};
 
 use super::Program;
+
+/// What the right-hand side of a `.cfg` `<-` substitution names in the root
+/// module scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfgRhs {
+    /// A root operator or function definition.
+    Def(DefId),
+    /// A root `CONSTANT` declaration. `assigned` reports whether `cfg`
+    /// contains an unqualified `name = value` entry (matching TLC's `defns`
+    /// presence check, distinct from effective last-wins binding precedence).
+    Const { id: ConstId, assigned: bool },
+}
 
 /// What is wrong with a configuration `<-` substitution (TLC's
 /// `SpecProcessor.processSpec` checks; the codes are in the CLI's `out::code`).
@@ -100,16 +112,6 @@ impl Program {
                 _ => None,
             })
             .collect();
-        // The root constants the configuration assigns a value (they are in
-        // TLC's `defns` and can be a right-hand side).
-        let mut valued: Vec<String> = Vec::new();
-        for b in &cfg.constants {
-            if let ConstBinding::Value { name, module: None, .. } = b {
-                if matches!(self.lookup_root(name), Some(RootSymbol::Const(_))) {
-                    valued.push(name.clone());
-                }
-            }
-        }
         // Plain substitutions: TLC walks the root constants, then the root
         // operator definitions, so a left-hand side that is neither is only
         // reported once the walk is over.
@@ -122,7 +124,7 @@ impl Program {
             if plain.iter().any(|(l, _)| l == rhs) {
                 return Some(CfgSubstError::RhsAppearedAfterLhs(rhs.clone()));
             }
-            match self.defns_arity(rhs, &valued) {
+            match self.rhs_arity(cfg, rhs) {
                 None => return Some(CfgSubstError::WrongSubstitution { lhs: lhs.clone(), rhs: rhs.clone() }),
                 Some(rhs_arity) => {
                     if lhs_arity != rhs_arity {
@@ -149,7 +151,7 @@ impl Program {
             if mods.iter().any(|(mm, l, _)| mm == m && l == rhs) {
                 return Some(CfgSubstError::RhsAppearedAfterLhs(rhs.clone()));
             }
-            match self.defns_arity(rhs, &valued) {
+            match self.rhs_arity(cfg, rhs) {
                 None => return Some(CfgSubstError::WrongSubstitution { lhs: lhs.clone(), rhs: rhs.clone() }),
                 Some(rhs_arity) => {
                     if ds.iter().any(|&d| self.def_arity(d) != rhs_arity) {
@@ -159,6 +161,21 @@ impl Program {
             }
         }
         unknown.map(CfgSubstError::NoModules)
+    }
+
+    /// Classify the right-hand side `name` of a `.cfg` `<-` substitution in
+    /// the root module scope, resolving any referenced root definition.
+    ///
+    /// Returns `Some(CfgRhs::Def(d))` for a root operator or function
+    /// definition, `Some(CfgRhs::Const { id, assigned })` for a root constant
+    /// declaration (with `assigned` reflecting whether `cfg` has an
+    /// unqualified `name = value` entry), or `None` if `name` is neither.
+    pub fn cfg_rhs(&mut self, cfg: &tlx_front::cfg::Config, name: &str) -> Option<CfgRhs> {
+        match self.lookup_root(name) {
+            Some(RootSymbol::Def(d)) => Some(CfgRhs::Def(d)),
+            Some(RootSymbol::Const(id)) => Some(CfgRhs::Const { id, assigned: cfg.last_def_value_in(None, name).is_some() }),
+            _ => None,
+        }
     }
 
     /// The arity of `name` as the left-hand side of a plain `<-`: a root
@@ -171,16 +188,14 @@ impl Program {
         }
     }
 
-    /// What the right-hand side of a `<-` denotes in TLC's `defns`: an
-    /// operator definition (its arity), or a 0-ary constant with a value.
-    /// `None`: not defined.
-    fn defns_arity(&mut self, name: &str, valued: &[String]) -> Option<usize> {
-        if valued.iter().any(|v| v == name) {
-            return Some(0);
-        }
-        match self.lookup_root(name) {
-            Some(RootSymbol::Def(d)) => Some(self.def_arity(d)),
-            _ => None,
+    /// Project a substitution right-hand side to its arity in TLC's `defns`:
+    /// a root operator definition's declared arity, or `0` for a root constant
+    /// with an unqualified value assignment. `None`: not defined as a target.
+    fn rhs_arity(&mut self, cfg: &tlx_front::cfg::Config, name: &str) -> Option<usize> {
+        match self.cfg_rhs(cfg, name)? {
+            CfgRhs::Def(d) => Some(self.def_arity(d)),
+            CfgRhs::Const { assigned: true, .. } => Some(0),
+            CfgRhs::Const { assigned: false, .. } => None,
         }
     }
 
@@ -261,9 +276,15 @@ mod tests {
     use tlx_front::cfg::parse_cfg;
 
     fn load(tag: &str, src: &str) -> (tlx_testkit::TempDir, Program) {
+        load_files(tag, "CfgUnit.tla", &[("CfgUnit.tla", src)])
+    }
+
+    fn load_files(tag: &str, root_name: &str, files: &[(&str, &str)]) -> (tlx_testkit::TempDir, Program) {
         let dir = tlx_testkit::TempDir::new(tag);
-        let root = dir.write("CfgUnit.tla", src);
-        let prog = Program::load(&root, &[]).unwrap();
+        for (name, src) in files {
+            dir.write(name, src);
+        }
+        let prog = Program::load(&dir.join(root_name), &[]).unwrap();
         (dir, prog)
     }
 
@@ -297,5 +318,197 @@ Next == UNCHANGED x
         let (_dir, mut prog) = load("sema-cfg-check-defs", spec);
         let cfg = parse_cfg("SPECIFICATION Missing\nINIT Init\n").unwrap();
         assert_eq!(prog.check_cfg_defs(&cfg), Some(CfgNameError::NotBothSpecAndInit));
+    }
+
+    #[test]
+    fn cfg_rhs_classifies_defs_consts_imports_and_plain_value_presence() {
+        let ext = r#"---- MODULE ExtMod ----
+CONSTANT ExtC
+ExtNull == 1
+ExtBin(a, b) == a = b
+====
+"#;
+        let anon = r#"---- MODULE AnonMod ----
+AnonOp == 2
+====
+"#;
+        let named = r#"---- MODULE NamedMod ----
+NamedOnly == 3
+====
+"#;
+        let root = r#"---- MODULE CfgUnit ----
+EXTENDS ExtMod
+CONSTANT C, D, ParamC(_)
+VARIABLE x
+INSTANCE AnonMod
+NI == INSTANCE NamedMod
+NullOp == 10
+BinOp(a, b) == a = b
+Init == x = NI!NamedOnly
+Next == UNCHANGED x
+====
+"#;
+        let (_dir, mut prog) = load_files(
+            "sema-cfg-rhs-classify",
+            "CfgUnit.tla",
+            &[("ExtMod.tla", ext), ("AnonMod.tla", anon), ("NamedMod.tla", named), ("CfgUnit.tla", root)],
+        );
+
+        let cfg = parse_cfg(
+            "\
+CONSTANT D = 1
+CONSTANT D = 2
+CONSTANT ExtC = 5
+CONSTANT C = [NamedMod] 9
+CONSTANT ParamC(1) = 2
+CONSTANT NullOp = 99
+",
+        )
+        .unwrap();
+
+        let expect_def = |p: &mut Program, name: &str| match p.lookup_root(name) {
+            Some(RootSymbol::Def(d)) => CfgRhs::Def(d),
+            other => panic!("expected root def {name}, got {other:?}"),
+        };
+        let expect_const = |p: &mut Program, name: &str, assigned: bool| match p.lookup_root(name) {
+            Some(RootSymbol::Const(id)) => CfgRhs::Const { id, assigned },
+            other => panic!("expected root const {name}, got {other:?}"),
+        };
+
+        for name in ["NullOp", "BinOp", "ExtNull", "ExtBin", "AnonOp"] {
+            let expected = expect_def(&mut prog, name);
+            assert_eq!(prog.cfg_rhs(&cfg, name), Some(expected), "def {name}");
+        }
+        let expected_d = expect_const(&mut prog, "D", true);
+        let expected_ext = expect_const(&mut prog, "ExtC", true);
+        let expected_c = expect_const(&mut prog, "C", false);
+        let expected_param = expect_const(&mut prog, "ParamC", false);
+        assert_eq!(prog.cfg_rhs(&cfg, "D"), Some(expected_d));
+        assert_eq!(prog.cfg_rhs(&cfg, "ExtC"), Some(expected_ext));
+        assert_eq!(prog.cfg_rhs(&cfg, "C"), Some(expected_c));
+        assert_eq!(prog.cfg_rhs(&cfg, "ParamC"), Some(expected_param));
+
+        // Presence check via `last_def_value_in(None, name)` stays distinct from
+        // effective last-wins binding precedence (later OpValue or Subst).
+        let overridden_cfg = parse_cfg("CONSTANT D = 1\nCONSTANT D(1) = 2\nCONSTANT ExtC = 5\nCONSTANT ExtC <- NullOp\n").unwrap();
+        assert_eq!(prog.cfg_rhs(&overridden_cfg, "D"), Some(expected_d));
+        assert_eq!(prog.cfg_rhs(&overridden_cfg, "ExtC"), Some(expected_ext));
+
+        // Variables, named instances, non-root instance defs, and unknown names return None.
+        for name in ["x", "NI", "NamedOnly", "Missing"] {
+            assert_eq!(prog.cfg_rhs(&cfg, name), None, "non-rhs {name}");
+        }
+    }
+
+    #[test]
+    fn check_cfg_substitutions_preserves_plain_scoped_imports_chaining_and_order() {
+        let ext = r#"---- MODULE ExtMod ----
+CONSTANT ExtC
+ExtNull == 1
+ExtBin(a, b) == a = b
+====
+"#;
+        let anon = r#"---- MODULE AnonMod ----
+AnonOp == 2
+====
+"#;
+        let named = r#"---- MODULE NamedMod ----
+NamedNull == 3
+NamedOther == 4
+NamedBin(a, b) == a = b
+====
+"#;
+        let root = r#"---- MODULE CfgUnit ----
+EXTENDS ExtMod
+CONSTANT C, D, BinC(_, _)
+VARIABLE x
+INSTANCE AnonMod
+NI == INSTANCE NamedMod
+NullOp == 10
+BinOp(a, b) == a = b
+Init == x = NI!NamedNull
+Next == UNCHANGED x
+====
+"#;
+        let (_dir, mut prog) = load_files(
+            "sema-cfg-subst-matrix",
+            "CfgUnit.tla",
+            &[("ExtMod.tla", ext), ("AnonMod.tla", anon), ("NamedMod.tla", named), ("CfgUnit.tla", root)],
+        );
+
+        // Legal nullary, parameterized, imported, duplicate-assigned constant, and qualified redirects.
+        let valid_cfg = parse_cfg(
+            "\
+CONSTANT D = 1
+CONSTANT D = 2
+CONSTANT C <- D
+CONSTANT ExtC <- AnonOp
+CONSTANT BinC <- ExtBin
+CONSTANT NullOp <- ExtNull
+CONSTANT NamedNull <- [NamedMod] NullOp
+CONSTANT NamedBin <- [NamedMod] BinOp
+",
+        )
+        .unwrap();
+        assert_eq!(prog.check_cfg_substitutions(&valid_cfg), None);
+
+        // Module-scoped value binding does not make a root constant assignable as a plain RHS.
+        let scoped_val_cfg = parse_cfg("CONSTANT D = [NamedMod] 1\nCONSTANT C <- D\n").unwrap();
+        assert_eq!(
+            prog.check_cfg_substitutions(&scoped_val_cfg),
+            Some(CfgSubstError::WrongSubstitution { lhs: "C".into(), rhs: "D".into() })
+        );
+
+        // Unassigned constant, variable, and unknown RHS all produce WrongSubstitution.
+        for rhs in ["D", "x", "Missing"] {
+            let cfg = parse_cfg(&format!("CONSTANT C <- {rhs}\n")).unwrap();
+            assert_eq!(
+                prog.check_cfg_substitutions(&cfg),
+                Some(CfgSubstError::WrongSubstitution { lhs: "C".into(), rhs: rhs.into() }),
+                "plain rhs {rhs}"
+            );
+        }
+
+        // Plain and module-scoped arity errors.
+        let plain_arity = parse_cfg("CONSTANT BinC <- NullOp\n").unwrap();
+        assert_eq!(
+            prog.check_cfg_substitutions(&plain_arity),
+            Some(CfgSubstError::WrongNumberOfArgs { lhs: "BinC".into(), rhs: "NullOp".into() })
+        );
+        let scoped_arity = parse_cfg("CONSTANT NamedBin <- [NamedMod] NullOp\n").unwrap();
+        assert_eq!(
+            prog.check_cfg_substitutions(&scoped_arity),
+            Some(CfgSubstError::WrongNumberOfArgs { lhs: "NamedBin".into(), rhs: "NullOp".into() })
+        );
+
+        // Plain and module-scoped chaining both trigger RhsAppearedAfterLhs.
+        let plain_chain = parse_cfg("CONSTANT C <- D\nCONSTANT D <- NullOp\n").unwrap();
+        assert_eq!(prog.check_cfg_substitutions(&plain_chain), Some(CfgSubstError::RhsAppearedAfterLhs("D".into())));
+        let scoped_chain = parse_cfg("CONSTANT NamedNull <- [NamedMod] NamedOther\nCONSTANT NamedOther <- [NamedMod] NullOp\n").unwrap();
+        assert_eq!(prog.check_cfg_substitutions(&scoped_chain), Some(CfgSubstError::RhsAppearedAfterLhs("NamedOther".into())));
+
+        // Presence check: plain `D = 1` + `D <- NullOp` still classifies D as assigned for a
+        // separate module-scoped check (preserving zero-arity projection without triggering
+        // module-scoped RhsAppearedAfterLhs).
+        let mixed_cfg = parse_cfg("CONSTANT D = 1\nCONSTANT D <- NullOp\nCONSTANT NamedBin <- [NamedMod] D\n").unwrap();
+        assert_eq!(
+            prog.check_cfg_substitutions(&mixed_cfg),
+            Some(CfgSubstError::WrongNumberOfArgs { lhs: "NamedBin".into(), rhs: "D".into() })
+        );
+
+        // Plain unmatched LHS is deferred until after matched plain errors.
+        let deferred_unmatched = parse_cfg("CONSTANT UnknownLhs <- NullOp\nCONSTANT BinC <- NullOp\n").unwrap();
+        assert_eq!(
+            prog.check_cfg_substitutions(&deferred_unmatched),
+            Some(CfgSubstError::WrongNumberOfArgs { lhs: "BinC".into(), rhs: "NullOp".into() })
+        );
+        let only_unmatched = parse_cfg("CONSTANT UnknownLhs <- NullOp\n").unwrap();
+        assert_eq!(prog.check_cfg_substitutions(&only_unmatched), Some(CfgSubstError::IdDoesNotAppear("UnknownLhs".into())));
+
+        // Missing module is deferred until after other module-scoped errors.
+        let deferred_mod = parse_cfg("CONSTANT Foo <- [NoSuchMod] NullOp\nCONSTANT MissingOp <- [NamedMod] NullOp\n").unwrap();
+        assert_eq!(prog.check_cfg_substitutions(&deferred_mod), Some(CfgSubstError::IdDoesNotAppear("MissingOp".into())));
+        let only_missing_mod = parse_cfg("CONSTANT Foo <- [NoSuchMod] NullOp\n").unwrap();
+        assert_eq!(prog.check_cfg_substitutions(&only_missing_mod), Some(CfgSubstError::NoModules("NoSuchMod".into())));
     }
 }
