@@ -10,9 +10,9 @@
 
 mod projection;
 
-pub(in crate::optimize::phase) use projection::{peel_projection_spine, ProjStep, ProjectionPolicy};
+pub(in crate::optimize::phase) use projection::{peel_projection_spine, ProjStep, ProjectionPolicy, MAX_PROJECTION_STEPS};
 #[cfg(test)]
-pub(in crate::optimize::phase) use projection::{ProjectionPath, RootPrimePolicy, WrapperPolicy, MAX_PROJECTION_STEPS};
+pub(in crate::optimize::phase) use projection::{ProjectionPath, RootPrimePolicy, WrapperPolicy};
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 

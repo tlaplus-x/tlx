@@ -2,9 +2,26 @@
 
 `DerivedStateCertificate.lean` (`TlxOptimization.DerivedStateRule`) proves exact
 reachable-state bijection when one or more state coordinates (whole variables,
-keyed maps `v[k] = g(C, k)`, or fixed-schema record fields `r.f = f(C)`) are
-inductively determined by retained core coordinates across every `Init` and
-`Next` branch.
+keyed maps `v[k] = g(C, k)`, or depth-1 fixed-schema record fields `r.f = f(C)`)
+are inductively determined by retained core coordinates across every `Init` and
+`Next` branch. In sequential composition, Stage 1 `DerivedState` stays at depth-1
+fixed-schema record fields and hands its narrowed branches to Stage 2 `Erasure`,
+which eliminates whole variables and nested fixed-schema record leaves via
+`ErasureRule.RecordModel` (while flat downstream `PhaseField`/`EquivSym` bridges
+decline partial record splits).
+
+## Derived state + nested record-leaf erasure (`DerivedNestedErasure.tla`)
+
+`DerivedNestedErasure.tla` proves `rec.nTimeout = 0` inductively in Stage 1
+(`DerivedState`) and feeds the narrowed branches into Stage 2
+(`ErasureRule.RecordModel`), erasing depth-2 `rec.cfg.trace` (including a
+shadowed `@@` update) and depth-1 `rec.note` from the same record `rec` under
+`GeneratedSequentialProjection` (5 generated / 4 distinct states under `-tlc`
+reduced to 4 / 3).
+
+```sh
+target/release/tlx check proofs/derived/DerivedNestedErasure.tla -interp -optimize -noautosymmetry
+```
 
 ## Standalone derived state (`CachedQuorum.tla`)
 

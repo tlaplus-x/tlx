@@ -255,6 +255,55 @@ in the default mode:
 
 These are correctness coverage counts, not timing claims for small models.
 
+## Fixed-schema nested record-leaf erasure
+
+[ErasedRecordFields.tla](ErasedRecordFields.tla) ([ErasedRecordFields.cfg](ErasedRecordFields.cfg))
+and [ErasedNestedRecordFields.tla](ErasedNestedRecordFields.tla)
+([ErasedNestedRecordFields.cfg](ErasedNestedRecordFields.cfg)) exercise
+`ErasureCertificate.lean` (`ErasureRule.RecordModel`, `GeneratedErasure`) over
+flat and multi-level nested fixed-schema records across `Record`, `:>`, `@@`
+(including shadowed updates), multi-step `EXCEPT`, nested `@`, `IF`, total
+`CASE ... [] OTHER`, and `DOMAIN` checks at interior schema paths:
+
+- `ErasedRecordFields.tla` erases `rec.pc` and `rec.trace`, reducing 51
+  generated / 22 distinct states (`-tlc`) to 22 / 9.
+- `ErasedNestedRecordFields.tla` erases depth-3 `rec.cfg.dbg.tag`, depth-2
+  `rec.cfg.trace`, and depth-1 `rec.note`, reducing 47 generated / 20 distinct
+  states (`-tlc`) to 15 / 6 while retaining full concrete nested records for
+  counterexample and deadlock traces.
+- [ErasedRecordFieldsSym.tla](ErasedRecordFieldsSym.tla)
+  ([ErasedRecordFieldsSym.cfg](ErasedRecordFieldsSym.cfg)) composes fixed-record
+  leaf erasure (`meta.pc`, `meta.step`) with `Permutations(Server)` under
+  `ErasedEquivCertificate.lean` (`GeneratedErasedEquivSymmetry`), reducing 160
+  generated / 36 distinct states (`-tlc`) to 111 / 26 under erasure alone and
+  38 / 9 when composed with symmetry.
+- [ErasedNestedRecordFieldsSym.tla](ErasedNestedRecordFieldsSym.tla)
+  ([ErasedNestedRecordFieldsSym.cfg](ErasedNestedRecordFieldsSym.cfg)) composes
+  depth-2 nested fixed-record leaf erasure (`meta.cfg.tag`, `meta.note`, with a
+  shadowed `@@` update on `meta.cfg`) with `Permutations(Server)` over both
+  `ModelValue` and position-typed `Int` scalarsets under
+  `ErasedEquivCertificate.lean` (`GeneratedErasedEquivSymmetry`), reducing 37
+  generated / 9 distinct states (`-tlc`) to 33 / 8 under erasure alone and
+  17 / 4 when composed with symmetry.
+
+```sh
+./target/release/tlx check proofs/symmetry/ErasedNestedRecordFields.tla -tlc -interp
+./target/release/tlx check proofs/symmetry/ErasedNestedRecordFields.tla -optimize -noautosymmetry -interp
+```
+
+`python3 proofs/check_generated.py --lean lean --tlx target/release/tlx --negative`
+audits every `GeneratedErasure` `RecordModel` theorem (`schema_well_formed`,
+`live_origin_valid`, `live_slot_complete`, `slot_origin_valid`,
+`whole_slot_valid`, `dead_slot_complete`, `init_shadowed_ok`,
+`step_shadowed_ok`, `schema_invariant`,
+`project_reconstruct`, `reconstruct_project_valid`, `extract_reconstruct`,
+`live_sibling_reads_original`, `domain_preserved`, `shadowed_init_defined`,
+`shadowed_step_defined`, `raw_optimization_correct`, `project_equivariant`,
+`reduced_automorphism_of_concrete`) and requires Lean to reject dropped live
+fields in `projectFields`, removed concrete/reduced transitions, swapped live or
+dead sibling paths, and deleted or foreign-guard-substituted shadowed
+obligations (with every `some` intact).
+
 ## Erasure followed by symmetry
 
 [Erased.tla](Erased.tla) keeps two unobserved snapshots of a keyed map. Snapshots can
@@ -271,14 +320,23 @@ TLX_PARANOID=1 TLX_SYMMETRY_PARANOID=1 ./target/release/tlx check proofs/symmetr
 
 The combined generated certificate (`ErasedEquivCertificate.lean`,
 `GeneratedErasedEquivSymmetry`) includes the full source initialization, the
-actual hidden transfers, and the retained equivariant model with one common
-branch choice. Its intermediate erasure and final orbit certificates describe the
-same model. Seven audits cover both certificates, safety, stuttering, concrete
-counterexamples, deadlocks and formal orbit-key equivalence. Negative mutations reject
-broken key/value renaming, non-extensional cardinality, missing quotient
-initialization/successors, removed concrete hidden initialization/successors and
-changed reduced observations. Runtime tests retain concrete snapshot values in
-failing and deadlocking traces across execution tiers.
+actual hidden transfers, the inductive `RecordSchema` and path-bijection tables
+connected to the lowered `EquivRule` init/step branches (`partial_var_left`,
+`partial_var_right`, `init_matches_schema`, `step_matches_schema`), kernel-checked
+guarded shadowed-term obligations (`init_shadowed_ok`, `step_shadowed_ok`,
+`shadowed_init_defined`, `shadowed_step_defined`), and the retained
+equivariant model with one common branch choice. Its intermediate erasure and
+final orbit certificates describe the same model. Twenty-seven theorem audits
+cover the record-split tables and identities, guarded shadowed obligations, both
+certificates, safety, stuttering, concrete counterexamples, deadlocks and formal
+orbit-key equivalence.
+Negative mutations reject broken key/value renaming, non-extensional cardinality,
+dropped live fields in `projectFields`, missing quotient initialization/successors,
+removed concrete hidden initialization/successors, swapped live/dead sibling paths
+(including swapping live and dead sibling keys consistently across all schema tables
+against the lowered `EquivRule` branches), deleted or foreign-guard-substituted
+shadowed obligations, and changed reduced observations. Runtime tests retain
+concrete snapshot values in failing and deadlocking traces across execution tiers.
 
 [ErasedMultiKey.tla](ErasedMultiKey.tla) ([ErasedMultiKey.cfg](ErasedMultiKey.cfg))
 further exercises `ErasedEquivCertificate.lean` (`GeneratedErasedEquivSymmetry`) on

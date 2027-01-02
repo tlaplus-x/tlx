@@ -239,14 +239,18 @@ fn is_provably_infallible(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>
             is_provably_infallible(&args[0], const_info, bound_locals, depth + 1)
                 && is_provably_infallible(&args[1], const_info, bound_locals, depth + 1)
         }
-        ExprKind::Builtin { op: B::AtAt, args } if args.len() == 2 => decompose_fixed_record(e, None).is_some_and(|dec| {
+        ExprKind::Builtin { op: B::AtAt, args } if args.len() == 2 => decompose_fixed_record(e).is_some_and(|dec| {
             dec.conds.is_empty()
-                && dec.fields.values().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1))
+                && dec
+                    .top_fields(e.span)
+                    .is_some_and(|fs| fs.values().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1)))
                 && dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1))
         }),
-        ExprKind::Except { .. } => decompose_fixed_record(e, None).is_some_and(|dec| {
+        ExprKind::Except { .. } => decompose_fixed_record(e).is_some_and(|dec| {
             dec.conds.is_empty()
-                && dec.fields.values().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1))
+                && dec
+                    .top_fields(e.span)
+                    .is_some_and(|fs| fs.values().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1)))
                 && dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1))
         }),
         ExprKind::FnConstruct { bounds, body } if bounds.len() == 1 => {
@@ -268,12 +272,13 @@ fn constant_record_domain_keys(
     const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
     bound_locals: &[(LocalId, bool)],
 ) -> Option<BTreeSet<Arc<str>>> {
-    if let Some(dec) = decompose_fixed_record(rec, None) {
-        if dec.conds.is_empty()
-            && dec.fields.values().all(|v| is_provably_infallible(v, const_info, bound_locals, 0))
-            && dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, 0))
-        {
-            return Some(dec.fields.into_keys().collect());
+    if let Some(dec) = decompose_fixed_record(rec) {
+        if dec.conds.is_empty() && dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, 0)) {
+            if let Some(fields) = dec.top_fields(rec.span) {
+                if fields.values().all(|v| is_provably_infallible(v, const_info, bound_locals, 0)) {
+                    return Some(fields.into_keys().collect());
+                }
+            }
         }
     }
     if let ExprKind::FnConstruct { bounds, body } = &*rec.kind {
@@ -304,17 +309,18 @@ fn fold_constant_record_field(
     depth: usize,
     visits: &mut usize,
 ) -> Option<Expr> {
-    let dec = decompose_fixed_record(rec, None)?;
+    let dec = decompose_fixed_record(rec)?;
     if !dec.conds.is_empty() {
         return None;
     }
-    let val = dec.fields.get(field)?.clone();
-    let others_ok = dec.fields.iter().all(|(f, v)| &**f == field || is_provably_infallible(v, const_info, bound_locals, 0));
+    let fields = dec.top_fields(rec.span)?;
+    let val = fields.get(field)?.clone();
+    let others_ok = fields.iter().all(|(f, v)| &**f == field || is_provably_infallible(v, const_info, bound_locals, 0));
     let shadowed_ok = dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, 0));
     if !(others_ok && shadowed_ok) {
         return None;
     }
-    if dec.substituted_at_fields.contains(field) && policy == ConstFoldPolicy::DerivedCheckedArith {
+    if dec.top_field_substituted_at(field) && policy == ConstFoldPolicy::DerivedCheckedArith {
         return Some(simplify_const_rec(&val, const_info, policy, bound_locals, depth + 1, visits));
     }
     Some(val)

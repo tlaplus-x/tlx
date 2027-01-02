@@ -44,9 +44,9 @@ negative mutation checks are explicit.
 
 | Reduction | Connected certificate | Current behavior |
 |---|---|---|
-| Unobserved variables | `ErasureCertificate.lean` (safety) and `ErasedTemporalCertificate.lean` (safety + temporal/liveness, over `TemporalLogic.lean`): proved-total pure deterministic initializations and updates (scalars, records, functions, sets, sequences, conditionals, quantifiers, `EXCEPT`), copy cycles, constant record-domain folding (`"f" \in DOMAIN ConstRecord`), forward-domain `TypeOK` discharge, intra-step primed-scratch erasure (`v' = rhs(C, C')`), and iterative pruning of uncertifiable dead dependency cones; for temporal checking, memoryless overwrite-or-frame updates, kernel-checked fairness subscript soundness (`fairSubPreserved`), and 2-unrolling concrete lasso closure (`reduced_lasso_lifts`) | Enabled in default mode (disabled by `-noproject`) and under `-optimize` |
+| Unobserved variables and nested fixed-record leaves | `ErasureCertificate.lean` (`ErasureRule.RecordModel`, safety) and `ErasedTemporalCertificate.lean` (safety + temporal/liveness, over `TemporalLogic.lean`, capped at depth-1 record fields): proved-total pure deterministic initializations and updates (scalars, nested fixed-schema records up to depth `MAX_RECORD_DEPTH = 8` and `MAX_SCHEMA_FIELDS = 64` leaves across `Record`, `:>`, `@@`, multi-step `EXCEPT`, nested `@`, `IF`, total `CASE/OTHER`, `LET`/helper calls, dot and string indexing, and cross-variable or sibling sub-record copies), inductive prefix-tree `RecordSchema` conformance (`schema_invariant`, `project_reconstruct`, `reconstruct_project_valid`, `extract_reconstruct`, `live_sibling_reads_original`, `domain_preserved`, `shadowed_init_defined`, `shadowed_step_defined`, `raw_optimization_correct`), copy cycles, constant record-domain folding (`"f" \in DOMAIN ConstRecord`) and `DOMAIN` rewriting at any schema path, forward-domain `TypeOK` discharge, intra-step primed-scratch erasure (`v' = rhs(C, C')`), and iterative pruning of uncertifiable dead dependency cones; for temporal checking, memoryless overwrite-or-frame updates, kernel-checked fairness subscript soundness (`fairSubPreserved`), and 2-unrolling concrete lasso closure (`reduced_lasso_lifts`) | Enabled in default mode (disabled by `-noproject`) and under `-optimize` |
 | Inductively derived state | `DerivedStateCertificate.lean` (`GeneratedDerivedState`, over `PipelineCertificate.lean` + `Rules.lean`): exact reachable-state bijection (`reconstruct_project_of_valid`, `project_reconstruct`, `certificate`, `constrained_certificate`) eliminating whole variables, keyed maps `v[k] = g(C, k)`, and fixed-schema record fields `r.f = f(C)` inductively proved from every `Init` and `Next` branch without trusting user `INVARIANT`s, with kernel-checked (`decide`) dependency/update preservation tables | Class-A `derived-state-projection` enabled in default mode (disabled by `-noproject`) and under `-optimize`; standalone installation is gated on eliminating at least one state-dependent compound/heap-allocated slot and runs after state-merging projections and `tau-confluence` (unchanged constants and scalar-only derived slots still feed downstream `Erasure`/`PhaseField` when they unlock additional reductions) |
-| Sequential multi-stage projection | `GeneratedSequentialProjection` and `GeneratedSequentialSymmetry` (composing `DerivedStateCertificate.lean`, `ErasureCertificate.lean`, `FieldCertificate.lean`, `FieldSymCertificate.lean`, `EquivSymCertificate.lean`, and `OrbitQuotient.lean` directly via `Rules.lean`'s `compose` / `composeConstrained` and `PipelineCertificate.lean`'s `liftReachableCertificate`, with zero pairwise certificate files): fuses `DerivedState -> Erasure -> PhaseField` into one projected `VIEW` and optionally composes `OrbitQuotient` over automatic or active declared `.cfg` `SYMMETRY` | Enabled as `sequential-state-projection` in default mode (disabled by `-noproject`) and under `-optimize`, including over `IdentityTuple` `VIEW`s and active declared `.cfg` `SYMMETRY` (empty declared `SYMMETRY` does not block reductions) |
+| Sequential multi-stage projection | `GeneratedSequentialProjection` and `GeneratedSequentialSymmetry` (composing `DerivedStateCertificate.lean`, `ErasureCertificate.lean`, `FieldCertificate.lean`, `FieldSymCertificate.lean`, `EquivSymCertificate.lean`, and `OrbitQuotient.lean` directly via `Rules.lean`'s `compose` / `composeConstrained` and `PipelineCertificate.lean`'s `liftReachableCertificate`, with zero pairwise certificate files): fuses `DerivedState -> Erasure -> PhaseField` into one projected `VIEW` (with `DerivedState -> Erasure` instantiating `ErasureRule.RecordModel` for nested fixed-record leaf splits, while flat downstream `PhaseField`/`EquivSym` bridges decline partial record splits) and optionally composes `OrbitQuotient` over automatic or active declared `.cfg` `SYMMETRY` | Enabled as `sequential-state-projection` in default mode (disabled by `-noproject`) and under `-optimize`, including over `IdentityTuple` `VIEW`s and active declared `.cfg` `SYMMETRY` (empty declared `SYMMETRY` does not block reductions) |
 | Finite history summary | `HistoryCertificate.lean`: seen-set + prefix-monitor summaries; Boolean hole feedback into guards, retained updates, event values and conditional transfers | Enabled as `history-summary-projection` (`-optimize`) |
 | Relative ages | `AgeCertificate.lean`: single logical clock, fixed-domain timestamp maps, keep/reset/erase transfers, capped deadlines, `Decision` trees, and `Test.select` finite/dynamic-bound filters and quantifiers | Enabled as `relative-age-projection` (`-optimize`) |
 | Combined age/history | `AgeHistoryCertificate.lean`: one relative-age clock and one finite history over a shared retained core, with `Decision` and `Test.select`/`Test.bind` continuations | Enabled under `-optimize`; falls back to standalone age or history when composition declines |
@@ -66,7 +66,7 @@ negative mutation checks are explicit.
 | Automatic constant-hypergraph symmetry | `SubgroupSymCertificate.lean`: constant-stabilizing subgroups (order `<= 720`, universe `<= 24` moved model values, opaque strings, or position-typed `Int` atoms) of the colored constant hypergraph `Aut(C)`, covering coupled multi-sort mappings and cyclic/dihedral ring automorphisms, with `generatorsValid` checked in Lean | Enabled in default mode when `autosym` deduces candidate subgroups and no certified projection or non-retaining tuple `VIEW` is installed (omitting reconstructible tuple `VIEW`s with fresh-slot allocators fall back to `FreshAllocSymCertificate.lean`) |
 | Fresh-slot allocator orbit symmetry | `FreshAllocSymCertificate.lean`: orbit-simulation symmetry for injective-memo fresh-slot `CHOOSE` allocators (`S_n` on the allocator pool, optionally coupled with auxiliary `Aut(C)` subgroup generators) and inductively reconstructible omitting tuple `VIEW`s (omitting the memo table and/or transient last-key variable), with arbitrary universally quantified `CHOOSE` tie-breaking (`valRank`) and `.cfg` value/operator/module-scoped overrides (`certificate_with_overrides`) | Enabled in default mode for safety runs when the certified group canonicalizes efficiently (factorized, semi-factorized `H x prod Sym(K_g)` with `|H| <= 16`, or small explicit `|G| <= 16`); larger unfactorized explicit groups stay gated on `-optimize` and record the refusal under `-stats` |
 | Automatic temporal symmetry | `TemporalSymCertificate.lean` (total) and `PartialTemporalSymCertificate.lean` (error-equivariant `PartialEval.lean` + `PartialEquivSymCertificate.lean` over `TemporalLogic.lean` and `OrbitQuotient.lean`): Emerson–Sistla equivariant temporal symmetry for disjoint full products (`GeneratedTemporalSymmetry` / `GeneratedPartialTemporalSymmetry`, order `<= 5040`) and constant-stabilizing subgroups (`GeneratedTemporalSubgroupSymmetry` / `GeneratedPartialTemporalSubgroupSymmetry`, order `<= 720`), proving state/action atom equivariance, `WF`/`SF` enabledness invariance, safety/temporal runtime error equivariance (`error_preserved`, `temporal_error_reachable_preserved`), stuttering-closed fair trace projection/lifting, LTL verdict equivalence, and finite-orbit concrete lasso lifting (`quotient_lasso_lifts`) | Enabled in default mode over plain states or full-retention tuple `VIEW`s; `tlx-runtime` records the quotient behavior graph and unrolls counterexample lassos to concrete closure |
-| Projection composed with symmetry | `ErasedEquivCertificate.lean`, `FieldSymCertificate.lean`, `ThresholdSymCertificate.lean`, and `MessageCountSymCertificate.lean` (with `OrbitQuotient.lean`, plus `TemporalSymCertificate.lean` / `TemporalSymBridge.lean` for temporal message-count composition): unobserved-variable erasure, phase-dependent field masking, in-place threshold-counter saturation, or sender-anonymous message-count projection composed with certified equivariant symmetry (including disjoint products of full model-value, opaque string, or sort-separated position-typed `Int` scalarset groups with `sorts_valid` and `ScalarsetLayout`-guided projection canonicalization) over one shared concrete source model via `Rules.lean`'s `compose` / `composeConstrained` | Enabled when default mode or `-optimize` selects erasure, phase-dependent fields, threshold counters, or message-count projection (including temporal liveness for message-count projection) and the corresponding symmetry certificate matches the exact installed `VIEW` |
+| Projection composed with symmetry | `ErasedEquivCertificate.lean`, `FieldSymCertificate.lean`, `ThresholdSymCertificate.lean`, and `MessageCountSymCertificate.lean` (with `OrbitQuotient.lean`, plus `TemporalSymCertificate.lean` / `TemporalSymBridge.lean` for temporal message-count composition): unobserved-variable and inductive nested fixed-record leaf erasure (connecting `partialSchema` and path-bijection tables directly to lowered `EquivRule` init/step branches via `init_matches_schema` / `step_matches_schema`), phase-dependent field masking, in-place threshold-counter saturation, or sender-anonymous message-count projection composed with certified equivariant symmetry (including disjoint products of full model-value, opaque string, or sort-separated position-typed `Int` scalarset groups with `sorts_valid` and `ScalarsetLayout`-guided projection canonicalization) over one shared concrete source model via `Rules.lean`'s `compose` / `composeConstrained` | Enabled when default mode or `-optimize` selects erasure, phase-dependent fields, threshold counters, or message-count projection (including temporal liveness for message-count projection) and the corresponding symmetry certificate matches the exact installed `VIEW` |
 | Declared tuple `VIEW` | `EquivSymCertificate.lean` or `ChooseSymCertificate.lean` for a full-retention tuple (a bijection on states); `ErasedEquivCertificate.lean` for a tuple that omits certified-erasable variables; `FreshAllocSymCertificate.lean` for a tuple that omits an inductively reconstructible allocator table and/or transient last-key variable | Enabled in default mode (with the fast-canonicalization guard for `FreshAllocSymCertificate.lean`, unconditional under `-optimize`); computed, duplicated, guard-live, or otherwise uncertifiable views keep the declared `VIEW` search and report the refusal under `-stats` |
 | Counter export and cleanup pipeline | `PipelineCertificate.lean`: closed natural-number transition IR, inductive singleton/interval domains, and multi-pass composition | Enabled in `tlx optimize` |
 
@@ -463,10 +463,12 @@ reproduction commands.
 
 ## Unobserved state projection
 
-Unobserved-variable erasure (`phase/erasure/`) computes a backward cone of
-influence over state variables and omits variables that cannot affect any guard, retained state
-update, or checked invariant (such as action-label variables in CCF's `Consistency.tla`). This rule
-is purely structural and never inspects variable, action, or module names:
+Unobserved-state erasure (`phase/erasure/`) computes a backward cone of influence
+over whole state variables and inductively fixed-schema nested record leaves,
+omitting coordinates that cannot affect any guard, retained state update, or
+checked observation (such as action-label variables in CCF's `Consistency.tla`
+or nested telemetry/trace leaves inside fixed-schema state records). This rule
+is purely structural and never inspects variable, field, action, or module names:
 
 ```tla
 Init == x = 0 /\ tag = "init"
@@ -476,51 +478,102 @@ Inv == x \in {0, 1}
 ```
 
 Five reachable concrete states collapse to two projected classes over `<<x>>`, while stored
-representatives retain their real `tag` values for trace replay.
+representatives retain their real `tag` values for trace replay. The same projection
+generalizes to nested fixed-schema records such as `rec = [cfg |-> [live |-> 0, trace |-> "init"], note |-> 0]`,
+retaining `[cfg |-> [live |-> rec.cfg.live]]` in the visited-state key while keeping full
+concrete records in stored representatives and counterexample traces.
 
 ### Scope
 
-1. **Proved-total pure deterministic initializations and updates:** omitted variables may initialize
-   to and be updated by arbitrary pure, unprimed deterministic expressions over structured TLA+
-   values (scalars, records, functions, sets, sequences/tuples, conditionals, finite quantifiers,
-   `EXCEPT`, whole-variable copies including dead copy cycles, and `UNCHANGED`), provided the
-   shared `phase/sym_totality/` gate proves every initialization and branch update total,
-   error-free, and 32-bit overflow-free strictly from `Init`, `Next`, and preceding left-to-right
-   branch guards/bindings (never assuming checked invariants).
-2. **Iterative pruning of uncertifiable cones:** if a dead variable's initialization or update fails
-   totality or single-binding verification, that variable and every variable it transitively reads
-   are promoted back to live and remaining independent unobserved variables are re-checked, so one
-   partial or unbounded auxiliary variable never blocks erasing independent ghost state.
-3. **Single-binding discipline:** conjunction sums binding counts per variable while disjunction,
+1. **Inductive nested fixed-schema records (`phase/erasure/record_fields/`):** greatest-fixed-point
+   discovery infers a prefix-tree `RecordSchema` up to depth `MAX_RECORD_DEPTH = 8` and
+   `MAX_SCHEMA_FIELDS = 64` total leaves across all `Init` and `Next` branches, supporting
+   record literals, `:>`, `@@`, multi-step `EXCEPT` (`!.a.b`), nested `@`, `IF`, total
+   `CASE ... [] OTHER`, `LET` and helper operators, dot and string indexing (`r.a.b` /
+   `r["a"]["b"]`), `DOMAIN` at any schema path (`DOMAIN r.a`), sibling sub-record swaps,
+   and cross-variable fixed-record copies. If an inner sub-record changes shape on a branch
+   or collides with a moved `String` symmetry key, GFP coarsens only that sub-record to an
+   opaque leaf while preserving fixed outer siblings. Temporal erasure
+   (`ErasedTemporalCertificate.lean`) stays capped at depth-1 record fields, and Stage 1
+   `DerivedState` stays at depth-1 record fields while feeding its narrowed branches into
+   Stage 2 nested `Erasure`.
+2. **Proved-total pure deterministic initializations and updates:** omitted variables and
+   dead record leaves may initialize to and be updated by arbitrary pure, unprimed
+   deterministic expressions over structured TLA+ values (scalars, records, functions, sets,
+   sequences/tuples, conditionals, finite quantifiers, `EXCEPT`, copies including dead copy
+   cycles, and `UNCHANGED`), plus retained primed coordinates for intra-step scratch
+   assignments, provided the shared `phase/sym_totality/` gate proves every initialization,
+   branch update, shadowed overwritten RHS (`@@` / `EXCEPT`), and conditional selector
+   guard (`IF` / `CASE`) total, error-free, and 32-bit overflow-free strictly from `Init`,
+   `Next`, and preceding left-to-right branch guards/bindings (never assuming checked
+   invariants).
+3. **Iterative pruning of uncertifiable cones:** if a dead variable or dead record leaf's
+   initialization, update, or shadowed/conditional term fails totality or single-binding
+   verification, that coordinate and every coordinate it transitively reads are promoted
+   back to live and remaining independent unobserved coordinates are re-checked, so one
+   partial or unbounded auxiliary leaf never blocks erasing independent ghost state.
+4. **Single-binding discipline:** conjunction sums binding counts per variable while disjunction,
    `IF`, and `CASE` take the maximum, requiring at most one binding on every syntactic alternative.
    This rules out implicit equality guards such as `UNCHANGED tag /\ tag' = "idle"` that test old
    values without reading them syntactically.
-4. **Closed live cone:** guards, quantifier bounds, invariants, constraints, action properties, and
-   retained updates seed and close the live set across resolved calls, `LET` helpers, and
-   conservatively scanned higher-order operator actuals (including by-name and captured reads).
-   Primed occurrences outside recognized assignments count as reads.
+5. **Closed live cone (`peel_projection_spine`):** checks, guards, effects, quantifier bounds,
+   and retained updates seed and close liveness backward across resolved calls, `LET` helpers,
+   and conservatively scanned higher-order operator actuals. Reading an enclosing record or
+   sub-record (`rec`, `rec.cfg`), indexing dynamically (`rec.cfg[k]`), or passing a sub-record
+   to an opaque `RECURSIVE` helper marks that entire subtree live. Primed occurrences outside
+   recognized assignments count as reads.
 
 ### Lowered Rule & Lean Certificate
 
-`phase/erasure/mod.rs` splits concrete state into retained core `C` and hidden tuple `Hidden H`,
-emitting each hidden variable's literal, retained-copy, hidden-copy/frame, or proved-total
-expression (`initExpr` / `updateExpr`) transfer per normalized branch. Retained guards, updates,
-and observations are parameterized solely over `C` and branch-local witnesses.
-`ErasureCertificate.lean` proves hidden updates are total and unconstrained, constructs
-initialization and successor correspondence from every hidden representative, and discharges
-safety, stuttering safety, counterexample lifting, and deadlock preservation. When automatic
-symmetry is also active, `phase/equiv_sym/` (`ErasedEquivCertificate.lean`) composes the same
-erasure projection with symmetry over the retained variable tuple.
+`phase/erasure/emit.rs` lowers whole-variable and nested fixed-schema record-leaf erasure into
+`ErasureRule.RecordModel` in `ErasureCertificate.lean`, representing each partially erased
+record's retention prefix tree as an inductive `RecordSchema` and concrete/projected nested
+record values as `RVal V`. Kernel-decided (`decide`) tables bind every live and dead leaf path
+bijectively (`schema_well_formed`, `live_origin_valid`, `live_slot_complete`,
+`slot_origin_valid`, `whole_slot_valid`, `dead_slot_complete`), while `RecordModel` proves:
+
+- inductive schema conformance on all reachable concrete states (`schema_invariant`),
+- path projection and reconstruction identities (`project_reconstruct`,
+  `reconstruct_project_valid`, `extract_reconstruct`),
+- exact live-sibling observation equivalence (`live_sibling_reads_original`, load-bearing
+  inside `certificate`),
+- `DOMAIN` stability at every schema path (`domain_preserved`),
+- shadowed-term definedness derived from kernel-checked `(branch, guardId, termId)` obligation
+  tables (`init_shadowed_ok`, `step_shadowed_ok`, `shadowed_init_defined`,
+  `shadowed_step_defined`), and
+- safety, raw-concrete safety (`raw_optimization_correct`), stuttering safety, counterexample
+  lifting, deadlock preservation, and symmetry equivariance (`project_equivariant`,
+  `reduced_automorphism_of_concrete`).
+
+When automatic symmetry is also active, `phase/equiv_sym/` (`ErasedEquivCertificate.lean`)
+composes nested fixed-record erasure with symmetry over the exact narrowed `VIEW` — binding each
+partial record variable (`partialVar`/`partialOfVar`) to its inductive `RecordSchema` and
+path-bijection tables, kernel-checking that every lowered `EquivRule` init/step branch conforms
+to `(partialSchema r).projected` (`init_matches_schema`, `step_matches_schema`), proving
+`schema_invariant`, `project_reconstruct`, `reconstruct_project_valid`, `extract_reconstruct`,
+`live_sibling_reads_original`, `domain_preserved`, and `shadowed_init_defined` /
+`shadowed_step_defined`, and narrowing nested `ScalarsetLayout::Record` trees for position-typed
+`Int` scalarsets in both `tlx-sema` and `tlx-eval`. In sequential multi-stage composition
+(`phase/compose/`), `DerivedState -> Erasure` (`GeneratedSequentialProjection`) likewise
+instantiates `ErasureRule.RecordModel` directly, while flat downstream bridges
+(`Erasure -> PhaseField`, `DerivedState -> Erasure -> PhaseField`, `FieldSym`, and
+`DerivedState -> Erasure -> EquivSym`) decline partial record splits so no composed certificate
+skips the checked record split.
 
 ### Refusals & Trusted Computing Base (TCB)
 
-- **Refusals:** partial, overflowing, empty-domain, primed-RHS, or multi-binding hidden updates,
-  observable builtin effects, unresolved operator constants, recursive action expansion, read-scan
-  traversal above 100,000 nodes or depth 128, and observations outside invariants/deadlock/supported
-  constraints and action properties.
-- **TCB:** HIR dependency and single-binding analysis, branch normalization, `sym_totality`
-  totality/overflow verification, universal leaf interpretation of retained HIR, and runtime `VIEW`
-  fingerprinting.
+- **Refusals:** enclosing record/sub-record reads, dynamic or out-of-schema selectors, escaping
+  sub-records passed to opaque recursive operators, partial/overflowing/empty-domain/multi-binding
+  hidden updates or shadowed/conditional terms, observable builtin effects, unresolved operator
+  constants, record schema depth `> 8` or leaf counts `> 64` (coarsened/declined; decomposition
+  depth `>= 64`), temporal specs needing depth `>= 2` record erasure, erasure normalization above
+  its 400,000 work budget or depth `>= 128`, branch splitting above 100,000 nodes or depth
+  `>= 128`, read-scan recursion depth `>= 192` (with projection chains above 63 steps treated as
+  enclosing reads), intra-step scratch substitution above 16,384 nodes or depth `>= 96`, and
+  observations outside invariants/deadlock/supported constraints and action properties.
+- **TCB:** HIR schema discovery, dependency and single-binding analysis, branch normalization,
+  `sym_totality` totality/overflow verification, universal leaf interpretation of retained HIR,
+  and runtime `VIEW` fingerprinting.
 
 ## Finite history projection
 

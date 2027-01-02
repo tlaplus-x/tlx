@@ -108,17 +108,29 @@ pub(crate) fn run_identity(
         ("seed".into(), (seed as i64).to_string()),
         ("maxSetSize".into(), tlx_value::limits::max_set_size().to_string()),
         ("symmetry".into(), symmetry.map_or_else(|| "none".to_string(), |s| s.group.clone())),
-        (
-            "projection".into(),
-            if model.tau_action_count() > 0 {
-                format!("tau-confluence:{}", model.tau_action_count())
-            } else if model.has_automatic_projection() {
-                "applied".into()
-            } else {
-                "none".into()
-            },
-        ),
+        ("projection".into(), projection_identity(model)),
     ]
+}
+
+fn projection_identity(model: &InterpModel) -> String {
+    let mut parts: Vec<String> = model
+        .reduction_pipeline()
+        .stages
+        .iter()
+        .filter(|stage| !stage.is_standalone_symmetry())
+        .map(|stage| if stage.details.is_empty() { stage.rule.to_string() } else { format!("{}:{:?}", stage.rule, stage.details) })
+        .collect();
+    if model.tau_action_count() > 0 && !model.reduction_pipeline().stages.iter().any(|stage| stage.rule == "tau-confluence-prioritization")
+    {
+        parts.push(format!("tau-confluence:{}", model.tau_action_count()));
+    }
+    if !parts.is_empty() {
+        parts.join("+")
+    } else if model.has_automatic_projection() {
+        "applied".into()
+    } else {
+        "none".into()
+    }
 }
 
 /// Why checkpoint `ck` (its identity) is not of run `now`, if it is not.

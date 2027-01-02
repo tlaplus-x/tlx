@@ -46,7 +46,8 @@ registers, `RandomElement` at state level, IO) is not reduced, with a one-line n
   apply with a connected Lean certificate. Certified automatic symmetry (`-noautosymmetry`) and
   Class-A state reductions (`derived-state-projection` via `DerivedStateCertificate.lean` for
   state-dependent compound/heap-allocated derived coordinates, `unobserved-state-projection` for
-  safety and temporal checking, merge-witnessed `phase-field-projection`, their sequential
+  whole variables and nested fixed-schema record leaves under safety (and depth-1 record fields
+  under temporal checking), merge-witnessed `phase-field-projection`, their sequential
   composition `sequential-state-projection`, merge-witnessed `message-count-projection`
   via `MessageCountCertificate.lean` / `MessageCountSymCertificate.lean` for safety, constrained
   safety, and `WF`/`SF` fair temporal liveness, statically `i32`-bounded

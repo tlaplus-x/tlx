@@ -11,8 +11,8 @@ use super::super::{
     domain::{Domain, Domains},
     erasure::{
         record_fields::{
-            branch_record_binding, collect_reads, discover_fixed_record_schemas, extract_var_field_read, is_var_field_read,
-            FieldLivenessGraph, ReadCoord, RecordBranchBinding,
+            branch_record_binding, collect_reads, discover_fixed_record_schemas_with_depth, extract_var_field_read, is_var_field_read,
+            FieldLivenessGraph, ReadCoord, RecordBranchBinding, RecordSchema,
         },
         HiddenBinding,
     },
@@ -100,7 +100,7 @@ fn mine_candidates(
     program: &Program,
     initial: &[Branch],
     spec: CheckSpec<'_>,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     avoid_str_keys: &BTreeSet<Arc<str>>,
     excluded_vars: &BTreeSet<VarId>,
 ) -> Vec<Candidate> {
@@ -113,13 +113,15 @@ fn mine_candidates(
                 continue;
             }
             if let Some(schema) = schemas.get(&v) {
-                if let Some(RecordBranchBinding::Assign { decomposed, .. }) = branch_record_binding(first_init, v, schema, false) {
-                    for (field, rhs) in decomposed.fields {
-                        if !avoid_str_keys.contains(&field) && !mentions_phase_var(&rhs, true) && !mentions_var(&rhs, v) {
-                            push_unique_candidate(
-                                &mut out,
-                                Candidate { slot: DerivedSlot::RecordField(v, field), kind: DerivedKind::Scalar(rhs) },
-                            );
+                if let Some(RecordBranchBinding::Assign { decomposed, .. }) = branch_record_binding(first_init, v, schema, None, false) {
+                    for (path, rhs) in decomposed.leaves() {
+                        if let [field] = path.as_slice() {
+                            if !avoid_str_keys.contains(field) && !mentions_phase_var(rhs, true) && !mentions_var(rhs, v) {
+                                push_unique_candidate(
+                                    &mut out,
+                                    Candidate { slot: DerivedSlot::RecordField(v, field.clone()), kind: DerivedKind::Scalar(rhs.clone()) },
+                                );
+                            }
                         }
                     }
                 }
@@ -157,7 +159,7 @@ fn mine_candidates(
 
 fn mine_hint_conjunct(
     c: &Expr,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     avoid_str_keys: &BTreeSet<Arc<str>>,
     excluded_vars: &BTreeSet<VarId>,
     out: &mut Vec<Candidate>,
@@ -184,7 +186,7 @@ fn mine_hint_conjunct(
                 } else if let Some((v, field)) = extract_var_field_read(lhs) {
                     if !excluded_vars.contains(&v)
                         && !avoid_str_keys.contains(&field)
-                        && schemas.get(&v).is_some_and(|s| s.contains(&field))
+                        && schemas.get(&v).is_some_and(|s| s.direct_fields().is_some_and(|m| m.contains_key(&field)))
                         && !mentions_var(rhs, v)
                     {
                         push_unique_candidate(
@@ -240,12 +242,12 @@ fn mine_hint_conjunct(
     }
 }
 
-fn extract_init_bindings(program: &Program, branch: &Branch, schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>) -> BTreeMap<VarId, Expr> {
+fn extract_init_bindings(program: &Program, branch: &Branch, schemas: &BTreeMap<VarId, RecordSchema>) -> BTreeMap<VarId, Expr> {
     let mut map = BTreeMap::new();
     for vi in 0..program.vars.len() {
         let v = VarId(vi as u32);
         if let Some(schema) = schemas.get(&v) {
-            if let Some(RecordBranchBinding::Assign { term_idx, .. }) = branch_record_binding(branch, v, schema, false) {
+            if let Some(RecordBranchBinding::Assign { term_idx, .. }) = branch_record_binding(branch, v, schema, None, false) {
                 if let ExprKind::Builtin { op: B::Eq, args } = &*branch.terms[term_idx].kind {
                     map.insert(v, args[1].clone());
                 }
@@ -267,11 +269,7 @@ pub(super) struct NextBranchBindings {
     single_key_except: BTreeMap<VarId, (Expr, Expr)>,
 }
 
-pub(super) fn extract_next_bindings(
-    program: &Program,
-    branch: &Branch,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
-) -> NextBranchBindings {
+pub(super) fn extract_next_bindings(program: &Program, branch: &Branch, schemas: &BTreeMap<VarId, RecordSchema>) -> NextBranchBindings {
     let mut next_exprs = BTreeMap::new();
     let mut unchanged_vars = BTreeSet::new();
     let mut unchanged_fields = BTreeSet::new();
@@ -280,10 +278,11 @@ pub(super) fn extract_next_bindings(
     for vi in 0..program.vars.len() {
         let v = VarId(vi as u32);
         if let Some(schema) = schemas.get(&v) {
-            match branch_record_binding(branch, v, schema, true) {
+            let field_names = schema.direct_field_names();
+            match branch_record_binding(branch, v, schema, Some(schemas), true) {
                 Some(RecordBranchBinding::Unchanged) => {
                     unchanged_vars.insert(v);
-                    for f in schema {
+                    for f in &field_names {
                         unchanged_fields.insert((v, f.clone()));
                     }
                     next_exprs.insert(v, Expr::new(ExprKind::Var(v), program.vars[vi].span));
@@ -293,8 +292,8 @@ pub(super) fn extract_next_bindings(
                         next_exprs.insert(v, args[1].clone());
                     }
                     let mut all_unch = true;
-                    for f in schema {
-                        if let Some(rhs) = decomposed.fields.get(f) {
+                    for f in &field_names {
+                        if let Some(rhs) = decomposed.get_leaf(std::slice::from_ref(f)) {
                             if is_var_field_read(rhs, Some(v), f) {
                                 unchanged_fields.insert((v, f.clone()));
                             } else {
@@ -341,7 +340,7 @@ pub(super) fn extract_next_bindings(
 fn collect_keyed_deps(
     e: &Expr,
     key_local: LocalId,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     same_key_kmaps: &mut BTreeSet<VarId>,
     global_vars: &mut BTreeSet<ReadCoord>,
@@ -351,8 +350,8 @@ fn collect_keyed_deps(
         return false;
     }
     if let Some((v, field)) = extract_var_field_read(e) {
-        if schemas.get(&v).is_some_and(|s| s.contains(&field)) {
-            global_vars.insert(ReadCoord::Field(v, field));
+        if schemas.get(&v).is_some_and(|s| s.direct_fields().is_some_and(|m| m.contains_key(&field))) {
+            global_vars.insert(ReadCoord::field(v, field));
             return true;
         }
     }
@@ -368,13 +367,13 @@ fn collect_keyed_deps(
     }
     match &*e.kind {
         ExprKind::Var(v) => {
-            global_vars.insert(ReadCoord::Whole(*v));
+            global_vars.insert(ReadCoord::whole(*v));
             true
         }
         ExprKind::Apply { op: OpRef::Def(d), args } => {
             let Some(Some(vs)) = opaque_vars.get(d) else { return false };
             for &v in vs {
-                global_vars.insert(ReadCoord::Whole(v));
+                global_vars.insert(ReadCoord::whole(v));
             }
             args.iter().all(|a| collect_keyed_deps(a, key_local, schemas, opaque_vars, same_key_kmaps, global_vars, depth + 1))
         }
@@ -393,17 +392,17 @@ fn collect_keyed_deps(
 #[allow(clippy::too_many_arguments)]
 fn record_field_has_no_bare_reads(
     v: VarId,
-    schema: &BTreeSet<Arc<str>>,
+    schema: &RecordSchema,
     initial: &[Branch],
     steps: &[Branch],
     spec: CheckSpec<'_>,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     totality: &TotalityChecker<'_>,
 ) -> bool {
     let check_expr = |e: &Expr| -> bool {
         let mut reads = BTreeSet::new();
-        collect_reads(e, schemas, opaque_vars, true, &mut reads) && !reads.contains(&ReadCoord::Whole(v))
+        collect_reads(e, schemas, opaque_vars, true, &mut reads) && !reads.contains(&ReadCoord::whole(v))
     };
     if !spec.all_exprs().all(check_expr) {
         return false;
@@ -414,7 +413,7 @@ fn record_field_has_no_bare_reads(
             if !b.bounds.iter().all(|bnd| check_expr(&bnd.set)) {
                 return false;
             }
-            let Some(bind) = branch_record_binding(b, v, schema, primed) else { return false };
+            let Some(bind) = branch_record_binding(b, v, schema, primed.then_some(schemas), primed) else { return false };
             let assign_idx = match &bind {
                 RecordBranchBinding::Unchanged => None,
                 RecordBranchBinding::Assign { term_idx, decomposed } => {
@@ -428,7 +427,12 @@ fn record_field_has_no_bare_reads(
                             return false;
                         }
                     }
-                    for val in decomposed.fields.values().chain(&decomposed.conds).chain(&decomposed.shadowed) {
+                    for (_, val) in decomposed.leaves() {
+                        if !check_expr(val) {
+                            return false;
+                        }
+                    }
+                    for val in decomposed.conds.iter().chain(&decomposed.shadowed) {
                         if !check_expr(val) {
                             return false;
                         }
@@ -468,7 +472,7 @@ struct CandidateDeps {
 
 fn collect_and_check_deps(
     cand: &Candidate,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     totality: &TotalityChecker<'_>,
 ) -> Option<CandidateDeps> {
@@ -491,26 +495,19 @@ fn collect_and_check_deps(
                 return None;
             }
             for r in global_reads {
-                match r {
-                    ReadCoord::Whole(v) if same_key_kmaps.contains(&v) => {
-                        global_kmaps.insert(v);
-                    }
-                    other => {
-                        scalar_deps.insert(other);
-                    }
+                if r.is_whole() && same_key_kmaps.contains(&r.var) {
+                    global_kmaps.insert(r.var);
+                } else {
+                    scalar_deps.insert(r);
                 }
             }
             totality.check_expr_total_shape_with_prime(&cand.kind.as_expr(), false, &CheckEnv::default())?;
         }
     }
     let self_dep = match &cand.slot {
-        DerivedSlot::WholeVar(v) => {
-            scalar_deps.iter().any(|r| matches!(r, ReadCoord::Whole(u) | ReadCoord::Field(u, _) if *u == *v))
-                || same_key_kmaps.contains(v)
-                || global_kmaps.contains(v)
-        }
+        DerivedSlot::WholeVar(v) => scalar_deps.iter().any(|r| r.var == *v) || same_key_kmaps.contains(v) || global_kmaps.contains(v),
         DerivedSlot::RecordField(v, f) => {
-            scalar_deps.contains(&ReadCoord::Whole(*v)) || scalar_deps.contains(&ReadCoord::Field(*v, f.clone()))
+            scalar_deps.contains(&ReadCoord::whole(*v)) || scalar_deps.contains(&ReadCoord::field(*v, f.clone()))
         }
     };
     (!self_dep).then_some(CandidateDeps { scalar_deps, same_key_kmaps, global_kmaps })
@@ -521,7 +518,7 @@ fn verify_init_branches(
     cand: &Candidate,
     initial: &[Branch],
     init_bindings: &[BTreeMap<VarId, Expr>],
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
     proved_consts: &ProvedConstants,
     totality: &TotalityChecker<'_>,
@@ -534,13 +531,13 @@ fn verify_init_branches(
             },
             DerivedSlot::RecordField(v, field) => {
                 let Some(schema) = schemas.get(v) else { return false };
-                let Some(RecordBranchBinding::Assign { decomposed, .. }) = branch_record_binding(b, *v, schema, false) else {
+                let Some(RecordBranchBinding::Assign { decomposed, .. }) = branch_record_binding(b, *v, schema, None, false) else {
                     return false;
                 };
                 if !decomposed.shadowed.is_empty() {
                     return false;
                 }
-                let Some(f_rhs) = decomposed.fields.get(field) else { return false };
+                let Some(f_rhs) = decomposed.get_leaf(std::slice::from_ref(field)) else { return false };
                 f_rhs.clone()
             }
         };
@@ -637,7 +634,7 @@ fn verify_scalar_step(
     b: &Branch,
     nb: &NextBranchBindings,
     deps: &CandidateDeps,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
     proved_consts: &ProvedConstants,
     totality: &TotalityChecker<'_>,
@@ -656,13 +653,13 @@ fn verify_scalar_step(
         },
         DerivedSlot::RecordField(v, field) => {
             let schema = schemas.get(v)?;
-            match branch_record_binding(b, *v, schema, true)? {
+            match branch_record_binding(b, *v, schema, Some(schemas), true)? {
                 RecordBranchBinding::Unchanged => (true, None),
                 RecordBranchBinding::Assign { decomposed, .. } => {
                     if !decomposed.shadowed.is_empty() {
                         return None;
                     }
-                    let rhs = decomposed.fields.get(field)?.clone();
+                    let rhs = decomposed.get_leaf(std::slice::from_ref(field))?.clone();
                     if is_var_field_read(&rhs, Some(*v), field) {
                         (true, None)
                     } else {
@@ -687,8 +684,8 @@ fn verify_scalar_step(
     let rhs_norm = proved_consts.apply(&rhs_exp, const_info, totality, &b_env);
     let mut f_except_vars = BTreeSet::new();
     for r in &deps.scalar_deps {
-        if let ReadCoord::Whole(u) = r {
-            f_except_vars.insert(*u);
+        if r.is_whole() {
+            f_except_vars.insert(r.var);
         }
     }
     f_except_vars.extend(deps.same_key_kmaps.iter().copied());
@@ -806,12 +803,12 @@ impl VerifiedCandidate {
     fn depends_on_slot(&self, slot: &DerivedSlot) -> bool {
         match slot {
             DerivedSlot::WholeVar(v) => {
-                self.deps.scalar_deps.iter().any(|r| matches!(r, ReadCoord::Whole(u) | ReadCoord::Field(u, _) if *u == *v))
+                self.deps.scalar_deps.iter().any(|r| r.var == *v)
                     || self.deps.same_key_kmaps.contains(v)
                     || self.deps.global_kmaps.contains(v)
             }
             DerivedSlot::RecordField(v, f) => {
-                self.deps.scalar_deps.contains(&ReadCoord::Whole(*v)) || self.deps.scalar_deps.contains(&ReadCoord::Field(*v, f.clone()))
+                self.deps.scalar_deps.contains(&ReadCoord::whole(*v)) || self.deps.scalar_deps.contains(&ReadCoord::field(*v, f.clone()))
             }
         }
     }
@@ -825,7 +822,7 @@ fn verify_candidate(
     init_bindings: &[BTreeMap<VarId, Expr>],
     steps: &[Branch],
     next_bindings: &[NextBranchBindings],
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
     proved_consts: &ProvedConstants,
@@ -848,9 +845,10 @@ fn verify_candidate(
     let mut branch_actors = vec![None; steps.len()];
     for (sb, b) in steps.iter().enumerate() {
         let nb = &next_bindings[sb];
-        let all_scalar = deps.scalar_deps.iter().all(|r| match r {
-            ReadCoord::Whole(u) => nb.unchanged_vars.contains(u),
-            ReadCoord::Field(u, f) => nb.unchanged_vars.contains(u) || nb.unchanged_fields.contains(&(*u, f.clone())),
+        let all_scalar = deps.scalar_deps.iter().all(|r| match r.path.as_slice() {
+            [] => nb.unchanged_vars.contains(&r.var),
+            [f] => nb.unchanged_vars.contains(&r.var) || nb.unchanged_fields.contains(&(r.var, f.clone())),
+            _ => nb.unchanged_vars.contains(&r.var),
         });
         let all_same = deps.same_key_kmaps.iter().all(|u| nb.unchanged_vars.contains(u));
         let all_glob = deps.global_kmaps.iter().all(|u| nb.unchanged_vars.contains(u));
@@ -898,7 +896,7 @@ fn verify_candidate(
 
 fn assemble_plan(
     selected: Vec<VerifiedCandidate>,
-    schemas: BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: BTreeMap<VarId, RecordSchema>,
     next_bindings: &[NextBranchBindings],
 ) -> DerivedPlan {
     let step_count = next_bindings.len();
@@ -906,9 +904,10 @@ fn assemble_plan(
     let mut kmap_vars: Vec<VarId> = Vec::new();
     for vc in &selected {
         for r in &vc.deps.scalar_deps {
-            let coord = match r {
-                ReadCoord::Whole(v) => CoreCoord::WholeVar(*v),
-                ReadCoord::Field(v, f) => CoreCoord::RecordField(*v, f.clone()),
+            let coord = match r.path.as_slice() {
+                [] => CoreCoord::WholeVar(r.var),
+                [f] => CoreCoord::RecordField(r.var, f.clone()),
+                _ => CoreCoord::WholeVar(r.var),
             };
             if !core_coords.contains(&coord) {
                 core_coords.push(coord);
@@ -933,8 +932,8 @@ fn assemble_plan(
         let sdeps: Vec<bool> = core_coords
             .iter()
             .map(|cc| match cc {
-                CoreCoord::WholeVar(v) => vc.deps.scalar_deps.contains(&ReadCoord::Whole(*v)),
-                CoreCoord::RecordField(v, f) => vc.deps.scalar_deps.contains(&ReadCoord::Field(*v, f.clone())),
+                CoreCoord::WholeVar(v) => vc.deps.scalar_deps.contains(&ReadCoord::whole(*v)),
+                CoreCoord::RecordField(v, f) => vc.deps.scalar_deps.contains(&ReadCoord::field(*v, f.clone())),
             })
             .collect();
         match &vc.kind {
@@ -1000,8 +999,8 @@ fn assemble_plan(
                 derived_whole_vars.insert(*v);
             }
             DerivedSlot::RecordField(v, f) => {
-                let schema = &schemas[v];
-                partial_records.entry(*v).or_insert_with(|| (schema.clone(), BTreeSet::new())).1.insert(f.clone());
+                let fields = schemas[v].direct_field_names();
+                partial_records.entry(*v).or_insert_with(|| (fields, BTreeSet::new())).1.insert(f.clone());
             }
         }
     }
@@ -1023,7 +1022,7 @@ fn refine_with_constants(
     init_bindings: &[BTreeMap<VarId, Expr>],
     steps: &[Branch],
     next_bindings: &[NextBranchBindings],
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
     totality: &TotalityChecker<'_>,
@@ -1138,7 +1137,7 @@ fn free_locals_subset(e: &Expr, allowed: LocalId) -> bool {
 fn mine_next_keyed_candidates(
     steps: &[Branch],
     next_bindings: &[NextBranchBindings],
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     excluded_vars: &BTreeSet<VarId>,
     out: &mut Vec<Candidate>,
 ) {
@@ -1196,10 +1195,10 @@ pub(in crate::optimize::phase) fn analyze_derived(
     if initial.is_empty() || steps.is_empty() {
         return None;
     }
-    let mut schemas = discover_fixed_record_schemas(program, initial, steps);
+    let mut schemas = discover_fixed_record_schemas_with_depth(program, initial, steps, 1);
     schemas.retain(|v, _| !excluded_vars.contains(v));
     if !avoid_str_keys.is_empty() {
-        schemas.retain(|_, fields| fields.iter().all(|f| !avoid_str_keys.contains(f)));
+        schemas.retain(|_, s| !s.mentions_any_field_name(&|f| avoid_str_keys.contains(f)));
     }
     let init_bindings: Vec<BTreeMap<VarId, Expr>> = initial.iter().map(|b| extract_init_bindings(program, b, &schemas)).collect();
     let next_bindings: Vec<NextBranchBindings> = steps.iter().map(|b| extract_next_bindings(program, b, &schemas)).collect();
@@ -1213,7 +1212,9 @@ pub(in crate::optimize::phase) fn analyze_derived(
         let (dead_whole, dead_partial) = graph.dead_plan(&BTreeSet::new());
         candidates.retain(|c| match &c.slot {
             DerivedSlot::WholeVar(v) => !dead_whole.contains(v),
-            DerivedSlot::RecordField(v, f) => !dead_whole.contains(v) && !dead_partial.get(v).is_some_and(|p| p.dead_fields.contains(f)),
+            DerivedSlot::RecordField(v, f) => {
+                !dead_whole.contains(v) && !dead_partial.get(v).is_some_and(|p| p.subtree_has_dead(std::slice::from_ref(f)))
+            }
         });
     }
     if candidates.is_empty() {

@@ -595,7 +595,8 @@ pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_gro
         return None;
     }
 
-    let (partial, schemas, slots) = build_erased_equiv_plan(program, &parsed, &all_keys, &totality, &init_raw, &step_raw)?;
+    let (partial, all_coarsened_schemas, schemas, slots) =
+        build_erased_equiv_plan(program, &parsed, &all_keys, &totality, &init_raw, &step_raw)?;
 
     let retained_var_layouts: Option<Vec<ScalarsetLayout>> = var_layouts.as_ref().map(|full| {
         parsed
@@ -604,15 +605,7 @@ pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_gro
             .map(|&v| {
                 let lay = &full[v.idx()];
                 if let Some(plan) = partial.get(&v) {
-                    if let ScalarsetLayout::Record(fields) = lay {
-                        let kept: BTreeMap<Arc<str>, ScalarsetLayout> =
-                            fields.iter().filter(|(f, _)| plan.live_fields.contains(*f)).map(|(f, l)| (f.clone(), l.clone())).collect();
-                        return if kept.values().any(ScalarsetLayout::has_int_key) {
-                            ScalarsetLayout::Record(kept)
-                        } else {
-                            ScalarsetLayout::Plain
-                        };
-                    }
+                    return super::erasure::record_fields::narrow_sema_scalarset_layout(lay, &plan.tree);
                 }
                 lay.clone()
             })
@@ -625,25 +618,43 @@ pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_gro
 
     let mut init_ir = Vec::with_capacity(init_raw.len());
     let mut init_branches = Vec::with_capacity(init_raw.len());
-    for b in &init_raw {
-        let (hidden, rewritten) =
-            prepare_erased_equiv_branch(b, &slots, &parsed.omitted_vars, &partial, &schemas, false, &mut hidden_atoms)?;
+    for (bi, b) in init_raw.iter().enumerate() {
+        let (guard_id, hidden, shadowed, rewritten) = prepare_erased_equiv_branch(
+            bi,
+            b,
+            &slots,
+            &parsed.omitted_vars,
+            &partial,
+            &all_coarsened_schemas,
+            &schemas,
+            false,
+            &mut hidden_atoms,
+        )?;
         let (doms, body_id) = ctx.lower_erased_branch_ir(&rewritten, &parsed.omitted_vars, false)?;
         let bounds: Vec<String> = doms.iter().map(|&d| ctx.render_set_pred_committed(d)).collect::<Option<_>>()?;
         let body = ctx.render_form_committed(body_id)?;
         init_ir.push((doms, body_id));
-        init_branches.push(output::ErasedBranch { bounds, body, hidden });
+        init_branches.push(output::ErasedBranch { guard_id, bounds, body, hidden, shadowed });
     }
     let mut step_ir = Vec::with_capacity(step_raw.len());
     let mut step_branches = Vec::with_capacity(step_raw.len());
-    for b in &step_raw {
-        let (hidden, rewritten) =
-            prepare_erased_equiv_branch(b, &slots, &parsed.omitted_vars, &partial, &schemas, true, &mut hidden_atoms)?;
+    for (bi, b) in step_raw.iter().enumerate() {
+        let (guard_id, hidden, shadowed, rewritten) = prepare_erased_equiv_branch(
+            bi,
+            b,
+            &slots,
+            &parsed.omitted_vars,
+            &partial,
+            &all_coarsened_schemas,
+            &schemas,
+            true,
+            &mut hidden_atoms,
+        )?;
         let (doms, body_id) = ctx.lower_erased_branch_ir(&rewritten, &parsed.omitted_vars, true)?;
         let bounds: Vec<String> = doms.iter().map(|&d| ctx.render_set_pred_committed(d)).collect::<Option<_>>()?;
         let body = ctx.render_form_committed(body_id)?;
         step_ir.push((doms, body_id));
-        step_branches.push(output::ErasedBranch { bounds, body, hidden });
+        step_branches.push(output::ErasedBranch { guard_id, bounds, body, hidden, shadowed });
     }
 
     let rewrite_obs = |es: &[Expr]| -> Option<Vec<Expr>> {
@@ -685,36 +696,76 @@ pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_gro
         return None;
     }
 
+    render_erased_equiv_cert(
+        &groups,
+        &mut ctx,
+        init,
+        &parsed,
+        &partial,
+        &slots,
+        &init_branches,
+        &step_branches,
+        &hidden_atoms,
+        &[&obs_form, &init_obs_form, &constraint_form, &action_constraint_form, &action_obs_form],
+        retained_var_layouts.as_deref(),
+        var_layouts,
+        &output::SafetyFormIds {
+            init: init_form_id,
+            next: next_form_id,
+            obs: obs_id,
+            init_obs: init_obs_id,
+            constraint: constraint_id,
+            action_constraint: action_constraint_id,
+            action_obs: action_obs_id,
+            constrained: spec.is_constrained(),
+        },
+        &norm,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_erased_equiv_cert(
+    groups: &[GroupInfo],
+    ctx: &mut lower::LowerCtx<'_>,
+    init: &Expr,
+    parsed: &super::erasure::record_fields::ParsedErasedView,
+    partial: &BTreeMap<VarId, super::erasure::record_fields::PartialRecordPlan>,
+    slots: &[super::erasure::record_fields::HiddenSlot],
+    init_branches: &[output::ErasedBranch],
+    step_branches: &[output::ErasedBranch],
+    hidden_atoms: &[String],
+    obs_forms: &[&str; 5],
+    retained_var_layouts: Option<&[ScalarsetLayout]>,
+    var_layouts: Option<Vec<ScalarsetLayout>>,
+    form_ids: &output::SafetyFormIds,
+    norm: &SymNormalizer<'_>,
+) -> Option<CertifiedSymmetry> {
+    let partial_vars: Vec<(VarId, &super::erasure::record_fields::PartialRecordPlan)> = partial.iter().map(|(&v, p)| (v, p)).collect();
+    let partial_retained_idx: Vec<usize> =
+        partial_vars.iter().map(|&(v, _)| parsed.retained_vars.iter().position(|&rv| rv == v)).collect::<Option<Vec<_>>>()?;
     let erased_desc = format!(
         "omitted variable indices {:?}; partial record fields {:?}; retained variables stay in source order",
         parsed.omitted_vars,
-        partial.iter().map(|(v, p)| (v.idx(), &p.dead_fields)).collect::<Vec<_>>()
+        partial.iter().map(|(v, p)| (v.idx(), p.dead_leaves())).collect::<Vec<_>>()
     );
     let erased = output::ErasedSpec {
         retained_count: parsed.retained_vars.len(),
-        hidden_count: slots.len(),
+        whole_hidden: parsed.omitted_vars.len(),
+        partial_vars: &partial_vars,
+        partial_retained_idx: &partial_retained_idx,
+        slots,
         erased_desc: &erased_desc,
-        init_branches: &init_branches,
-        step_branches: &step_branches,
-        hidden_atoms: &hidden_atoms,
-        obs: &obs_form,
-        init_obs: &init_obs_form,
-        constraint: &constraint_form,
-        action_constraint: &action_constraint_form,
-        action_obs: &action_obs_form,
-        constrained: spec.is_constrained(),
+        init_branches,
+        step_branches,
+        hidden_atoms,
+        obs: obs_forms[0],
+        init_obs: obs_forms[1],
+        constraint: obs_forms[2],
+        action_constraint: obs_forms[3],
+        action_obs: obs_forms[4],
+        constrained: form_ids.constrained,
     };
-    let form_ids = output::SafetyFormIds {
-        init: init_form_id,
-        next: next_form_id,
-        obs: obs_id,
-        init_obs: init_obs_id,
-        constraint: constraint_id,
-        action_constraint: action_constraint_id,
-        action_obs: action_obs_id,
-        constrained: spec.is_constrained(),
-    };
-    let open = output::render_erased(&groups, &mut ctx, init, &erased, retained_var_layouts.as_deref(), &form_ids)?;
+    let open = output::render_erased(groups, ctx, init, &erased, retained_var_layouts, form_ids)?;
     let cert = norm.attach_const_subst(open)?;
     Some(CertifiedSymmetry { kind: super::ProofCertKind::ErasedEquivSymmetry, certificate: cert, var_layouts, view_layout: None })
 }
@@ -729,100 +780,124 @@ fn build_erased_equiv_plan(
     step_raw: &[super::Branch],
 ) -> Option<(
     BTreeMap<VarId, super::erasure::record_fields::PartialRecordPlan>,
-    BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    BTreeMap<VarId, super::erasure::record_fields::RecordSchema>,
+    BTreeMap<VarId, super::erasure::record_fields::RecordSchema>,
     Vec<super::erasure::record_fields::HiddenSlot>,
 )> {
     use super::erasure::record_fields::{discover_fixed_record_schemas, HiddenSlot, PartialRecordPlan};
 
-    let all_schemas = discover_fixed_record_schemas(program, init_raw, step_raw);
+    let raw_schemas = discover_fixed_record_schemas(program, init_raw, step_raw);
+    let mut all_coarsened = BTreeMap::new();
+    for (v, raw_schema) in raw_schemas {
+        let schema = if all_keys.str.is_empty() { raw_schema } else { raw_schema.coarsen_avoiding_keys(&all_keys.str) };
+        if schema.is_record() {
+            all_coarsened.insert(v, schema);
+        }
+    }
     let mut partial = BTreeMap::new();
-    let mut schemas = BTreeMap::new();
-    for (&v, live_fields) in &parsed.partial_live_fields {
-        let schema = all_schemas.get(&v)?;
-        if schema.iter().any(|f| all_keys.contains_str(f)) {
+    let mut erased_schemas = BTreeMap::new();
+    for (&v, pview) in &parsed.partial_views {
+        let schema = all_coarsened.get(&v)?.clone();
+        let tree = pview.to_retention_tree(&schema)?;
+        if !(tree.has_live() && tree.has_dead()) {
             return None;
         }
-        if !live_fields.iter().all(|f| schema.contains(f)) || live_fields.len() >= schema.len() {
-            return None;
-        }
-        let dead_fields: BTreeSet<Arc<str>> = schema.difference(live_fields).cloned().collect();
-        schemas.insert(v, schema.clone());
-        partial.insert(v, PartialRecordPlan { var: v, schema: schema.clone(), live_fields: live_fields.clone(), dead_fields });
+        erased_schemas.insert(v, schema);
+        partial.insert(v, PartialRecordPlan { var: v, tree });
     }
     for &v in &parsed.omitted_vars {
-        if let Some(schema) = all_schemas.get(&v) {
-            if schema.iter().all(|f| !all_keys.contains_str(f)) {
-                schemas.insert(v, schema.clone());
-            }
+        if let Some(schema) = all_coarsened.get(&v) {
+            erased_schemas.insert(v, schema.clone());
         }
     }
 
     let mut slots: Vec<HiddenSlot> = parsed.omitted_vars.iter().copied().map(HiddenSlot::WholeVar).collect();
     for (&v, plan) in &partial {
-        for f in &plan.dead_fields {
-            if !super::erasure::record_field_certifiable(totality, v, &plan.schema, f, &parsed.omitted_vars, &partial, init_raw, step_raw) {
+        let schema = plan.schema();
+        for path in plan.dead_leaves() {
+            if !super::erasure::record_leaf_certifiable(
+                totality,
+                v,
+                &schema,
+                &all_coarsened,
+                &path,
+                &parsed.omitted_vars,
+                &partial,
+                init_raw,
+                step_raw,
+            ) {
                 return None;
             }
-            slots.push(HiddenSlot::RecordField(v, f.clone()));
+            slots.push(HiddenSlot::RecordLeaf(v, path));
         }
     }
     if slots.is_empty() {
         return None;
     }
-    Some((partial, schemas, slots))
+    Some((partial, all_coarsened, erased_schemas, slots))
 }
 
 fn expr_independent_of_partial(
     e: &Expr,
     partial: &BTreeMap<VarId, super::erasure::record_fields::PartialRecordPlan>,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, super::erasure::record_fields::RecordSchema>,
 ) -> bool {
-    use super::erasure::record_fields::{collect_reads, ReadCoord};
     if partial.is_empty() {
         return true;
     }
     let empty_opaque = std::collections::HashMap::new();
-    let mut reads = BTreeSet::new();
-    if !collect_reads(e, schemas, &empty_opaque, false, &mut reads) {
-        return false;
-    }
-    for r in reads {
-        match r {
-            ReadCoord::Whole(v) if partial.contains_key(&v) => return false,
-            ReadCoord::Field(v, f) if partial.get(&v).is_some_and(|p| p.dead_fields.contains(&f)) => return false,
-            _ => {}
-        }
-    }
-    true
+    super::erasure::record_fields::expr_reads_independent_of_hidden(e, &[], partial, schemas, &empty_opaque, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_erased_equiv_branch(
+    branch_idx: usize,
     branch: &super::Branch,
     slots: &[super::erasure::record_fields::HiddenSlot],
     omitted_vars: &[VarId],
     partial: &BTreeMap<VarId, super::erasure::record_fields::PartialRecordPlan>,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    all_schemas: &BTreeMap<VarId, super::erasure::record_fields::RecordSchema>,
+    schemas: &BTreeMap<VarId, super::erasure::record_fields::RecordSchema>,
     primed: bool,
     hidden_atoms: &mut Vec<String>,
-) -> Option<(Vec<String>, super::Branch)> {
+) -> Option<(usize, Vec<String>, Vec<super::erasure::emit::ShadowedOblSpec>, super::Branch)> {
+    use super::erasure::emit::ShadowedOblSpec;
     use super::erasure::record_fields::{
-        branch_record_binding, build_narrowed_record_assign, extract_var_field_read, rewrite_record_domains, HiddenSlot,
-        RecordBranchBinding,
+        extract_var_field_path, prepare_erased_branch_hir, ErasedBranchHirPolicy, HiddenSlot, RecordBranchBinding,
     };
     use super::erasure::{branch_hidden_binding, HiddenBinding};
     use crate::builtins::Builtin as B;
 
-    let mut partial_bindings = BTreeMap::new();
-    for (&v, plan) in partial {
-        let bind = branch_record_binding(branch, v, &plan.schema, primed)?;
-        if let RecordBranchBinding::Assign { decomposed, .. } = &bind {
-            let indep =
-                |e: &Expr| expr_independent_of_partial(e, partial, schemas) && !omitted_vars.iter().any(|&o| super::mentions_var(e, o));
-            if !decomposed.conds.iter().all(indep) || !decomposed.shadowed.iter().all(indep) {
-                return None;
-            }
-        }
-        partial_bindings.insert(v, bind);
+    let empty_opaque = std::collections::HashMap::new();
+    let policy = ErasedBranchHirPolicy {
+        omitted_whole: omitted_vars,
+        partial,
+        all_schemas,
+        schemas,
+        opaque_vars: &empty_opaque,
+        primed,
+        allow_output: false,
+        reject_omitted_in_retained: false,
+        keep_omitted_eq: true,
+        validate_partial_shadowed_indep: true,
+    };
+    let hir = prepare_erased_branch_hir(branch, None, &policy, |term| {
+        let ExprKind::Builtin { op: B::Unchanged, args } = &*term.kind else { return None };
+        (args.len() == 1 && super::ordinary_unchanged(&args[0])).then(|| term.clone())
+    })?;
+
+    let kind = if primed { "step" } else { "init" };
+    let guard_id = hidden_atoms.len();
+    hidden_atoms.push(format!(
+        "Erased {kind} branch {branch_idx} guard HIR:\nbounds: {:#?}\nterms: {:#?}",
+        hir.rewritten_branch.bounds, hir.rewritten_branch.terms
+    ));
+
+    let mut shadowed_out = Vec::with_capacity(hir.shadowed.len());
+    for sh in &hir.shadowed {
+        let term_id = hidden_atoms.len();
+        hidden_atoms.push(format!("Shadowed {kind} expr (guard {guard_id}) HIR: {sh:#?}"));
+        shadowed_out.push(ShadowedOblSpec { branch: branch_idx, guard_id, term_id });
     }
 
     let mut hidden_out = Vec::with_capacity(slots.len());
@@ -832,13 +907,13 @@ fn prepare_erased_equiv_branch(
                 HiddenBinding::Unchanged => format!("h ⟨{slot_idx}, by decide⟩"),
                 HiddenBinding::Assign { rhs, .. } => format_erased_equiv_rhs(slots, &rhs, primed, hidden_atoms),
             },
-            HiddenSlot::RecordField(v, field) => match &partial_bindings[v] {
+            HiddenSlot::RecordLeaf(v, path) => match &hir.partial_bindings[v] {
                 RecordBranchBinding::Unchanged => format!("h ⟨{slot_idx}, by decide⟩"),
                 RecordBranchBinding::Assign { decomposed, .. } => {
-                    let rhs = decomposed.fields.get(field)?;
+                    let rhs = decomposed.get_leaf(path)?;
                     if primed {
-                        if let Some((u, f)) = extract_var_field_read(rhs) {
-                            if let Some(j) = slots.iter().position(|s| *s == HiddenSlot::RecordField(u, f.clone())) {
+                        if let Some((u, p)) = extract_var_field_path(rhs) {
+                            if let Some(j) = slots.iter().position(|s| *s == HiddenSlot::RecordLeaf(u, p.clone())) {
                                 hidden_out.push(format!("h ⟨{j}, by decide⟩"));
                                 continue;
                             }
@@ -851,49 +926,7 @@ fn prepare_erased_equiv_branch(
         hidden_out.push(term);
     }
 
-    if schemas.is_empty() {
-        return Some((hidden_out, branch.clone()));
-    }
-
-    let mut new_bounds = Vec::with_capacity(branch.bounds.len());
-    for bnd in &branch.bounds {
-        if !expr_independent_of_partial(&bnd.set, partial, schemas) {
-            return None;
-        }
-        new_bounds.push(Bound { vars: bnd.vars.clone(), set: rewrite_record_domains(&bnd.set, schemas) });
-    }
-    let mut new_terms = Vec::with_capacity(branch.terms.len());
-    for term in &branch.terms {
-        match &*term.kind {
-            ExprKind::Builtin { op: B::Eq, args }
-                if args.len() == 2 && super::variable(&args[0], primed).is_some_and(|v| omitted_vars.contains(&v)) =>
-            {
-                new_terms.push(term.clone());
-            }
-            ExprKind::Builtin { op: B::Eq, args }
-                if args.len() == 2 && super::variable(&args[0], primed).is_some_and(|v| partial.contains_key(&v)) =>
-            {
-                let v = super::variable(&args[0], primed)?;
-                let plan = &partial[&v];
-                let RecordBranchBinding::Assign { decomposed, .. } = &partial_bindings[&v] else { return None };
-                if !plan.live_fields.iter().all(|f| expr_independent_of_partial(&decomposed.fields[f], partial, schemas)) {
-                    return None;
-                }
-                let narrowed = build_narrowed_record_assign(plan, decomposed, primed, term.span);
-                new_terms.push(rewrite_record_domains(&narrowed, schemas));
-            }
-            ExprKind::Builtin { op: B::Unchanged, args } if primed && args.len() == 1 && super::ordinary_unchanged(&args[0]) => {
-                new_terms.push(term.clone());
-            }
-            _ => {
-                if !expr_independent_of_partial(term, partial, schemas) {
-                    return None;
-                }
-                new_terms.push(rewrite_record_domains(term, schemas));
-            }
-        }
-    }
-    Some((hidden_out, super::Branch { bounds: new_bounds, terms: new_terms }))
+    Some((guard_id, hidden_out, shadowed_out, hir.rewritten_branch))
 }
 
 fn format_erased_equiv_rhs(
