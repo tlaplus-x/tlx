@@ -1289,6 +1289,9 @@ fn lower_op_apply(ip: &Interp, op: &ClassifyOp, args: &mut Vec<Expr>, span: Span
 /// (TLC's Java overrides with a `minLevel`, as TLCGet and IOExec, make a
 /// definition non-constant there; approximated by tlx's pure ones.)
 pub(crate) fn tlc_has_value(ip: &Interp, d: DefId) -> bool {
+    if ip.is_section_orig(d) {
+        return false;
+    }
     if ip.has_def_value(d) {
         return true;
     }

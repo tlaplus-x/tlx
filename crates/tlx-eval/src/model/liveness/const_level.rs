@@ -421,9 +421,9 @@ fn resolve_def_target(ip: &Interp, d: DefId, follow_builtin_override: bool) -> O
         return OpTarget::Value(v);
     }
     match ip.prog.defs[t.idx()].builtin {
-        Some(b) if follow_builtin_override => match ip.builtin_override(b) {
-            Some(ov) if ov != t => resolve_def_target(ip, ov, false),
-            _ => OpTarget::Builtin(b),
+        Some(b) if follow_builtin_override => match ip.def_builtin_override(t, b) {
+            Some(ov) => resolve_def_target(ip, ov, false),
+            None => OpTarget::Builtin(b),
         },
         Some(b) => OpTarget::Builtin(b),
         None => OpTarget::Def(t),

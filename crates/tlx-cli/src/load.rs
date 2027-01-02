@@ -142,9 +142,11 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<LoadOutcome, ExitCod
     }
     // ... and, last, whether the configuration says how to start and step
     // (SpecProcessor.processConfig; EC.TLC_CONFIG_MISSING_INIT/NEXT).
+    // Entries valued `TRUE` in TLC's root `defns` are dropped before TLC checks
+    // whether any invariants or properties require a behavior spec.
     if cfg.specification.is_none() {
-        let invariants = !cfg.invariants.is_empty();
-        let properties = !cfg.properties.is_empty();
+        let invariants = cfg.invariants.iter().any(|n| !cfg.is_true_const(n));
+        let properties = cfg.properties.iter().any(|n| !cfg.is_true_const(n));
         if cfg.init.is_none() && (invariants || properties || !prog.vars.is_empty()) {
             out::error(code::TLC_CONFIG_MISSING_INIT, "The configuration file did not specify the initial state predicate.");
             return Err(ExitCode::from(EXIT_CONFIG_ERROR));

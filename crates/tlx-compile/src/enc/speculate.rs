@@ -989,10 +989,13 @@ fn collect_bounds(base: &InterpModel, e: &hir::Expr, depth: usize, out: &mut Vec
     match &*e.kind {
         H::And(es) => es.iter().for_each(|x| collect_bounds(base, x, depth + 1, out)),
         H::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
+            if ip.has_def_value(*d) {
+                return;
+            }
             let d = ip.redirect_def(*d);
             let def = &ip.prog.defs[d.idx()];
             if let (None, DefKind::Op(body)) = (def.builtin, &def.kind) {
-                if !ip.is_const_def(d) {
+                if !ip.has_def_value(d) && !ip.is_const_def(d) {
                     collect_bounds(base, body, depth + 1, out);
                 }
             }

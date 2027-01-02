@@ -970,7 +970,7 @@ fn walk_strict_apply(
         }
     } else if !ip.defers_arg_errors(rd)
         && !ip.has_def_value(rd)
-        && def.builtin.is_none_or(|b| !ip.is_builtin_overridden(b))
+        && def.builtin.is_none_or(|b| ip.prog.is_original_clone(rd) || !ip.is_builtin_overridden(b))
         && def.params.len() == args.len()
         && def.params.iter().all(|p| ip.prog.locals[p.idx()].arity == 0)
     {

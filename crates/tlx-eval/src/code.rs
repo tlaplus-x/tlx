@@ -357,7 +357,7 @@ impl Interp {
     /// `Interp::apply` decides from the definition alone.
     fn compile_call(&self, d: DefId, args: &[Expr], hoist: bool, inline: bool) -> Node {
         let apply = || Node::Apply(OpRef::Def(d), args.to_vec());
-        if self.def_value.get(&d).is_some() {
+        if self.def_value(d).is_some() {
             return apply();
         }
         let t = self.redirect_def(d);
@@ -567,6 +567,7 @@ impl Interp {
                     return true;
                 }
                 match self.prog.defs[t.idx()].builtin {
+                    Some(b) if self.prog.is_original_clone(t) => self.constant_level_builtin(b),
                     Some(b) => self.builtin_closed(b),
                     None => !self.prog.def_is_let(t) && self.def_pure[t.idx()] && !self.def_effectful[t.idx()],
                 }

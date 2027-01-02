@@ -396,9 +396,12 @@ impl<'a> Enumerator<'a> {
             },
             ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
                 let ip = self.ip;
+                if ip.def_value(*d).is_some() {
+                    return None;
+                }
                 let d = ip.redirect_def(*d);
                 let def = &ip.prog.defs[d.idx()];
-                if def.builtin.is_some() || ip.def_value.contains_key(&d) {
+                if def.builtin.is_some() {
                     return None;
                 }
                 // TLC pre-evaluates constant definitions: a non-recursive constant
@@ -974,9 +977,12 @@ impl Interp {
     /// The name, body and environment of a call of user operator `d` that
     /// action splitting looks through: only if all arguments are constant-level.
     pub(crate) fn expand_for_split(self: &Arc<Self>, d: DefId, args: &[Expr], env: &Env) -> Option<(Arc<str>, &Expr, Env)> {
+        if self.def_value(d).is_some() {
+            return None;
+        }
         let d = self.redirect_def(d);
         let def = &self.prog.defs[d.idx()];
-        if def.builtin.is_some() || self.def_value.contains_key(&d) || self.def_const[d.idx()] {
+        if def.builtin.is_some() || self.def_const[d.idx()] {
             return None;
         }
         let DefKind::Op(body) = &def.kind else {
@@ -1366,11 +1372,14 @@ impl<'a> Enumerator<'a> {
     /// are expanded (arguments by name) so assignments inside them are recognized.
     fn go_call(&mut self, d: DefId, args: &[Expr], e: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
         let ip: &'a Arc<Interp> = self.ip;
+        if ip.def_value(d).is_some() {
+            return self.test(e, env, k);
+        }
         let d = ip.redirect_def(d);
         let def = &ip.prog.defs[d.idx()];
         let expand = ip.def_defer_errors[d.idx()] || ip.def_by_name[d.idx()];
         match &def.kind {
-            DefKind::Op(body) if expand && def.builtin.is_none() && !ip.def_value.contains_key(&d) && !ip.def_const[d.idx()] => {
+            DefKind::Op(body) if expand && def.builtin.is_none() && !ip.def_const[d.idx()] => {
                 let _depth = if ip.is_recursive(d) { Some(crate::depth::Guard::enter(e.span)?) } else { None };
                 let env2 = ip.bind_params(&def.params, args, env, &self.cx(), ip.def_env(d, env), true, false, false)?;
                 self.go(body, &env2, k)

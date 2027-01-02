@@ -49,6 +49,9 @@ impl Lowerer<'_> {
         }
         let op = self.op_arg(op, env).ok()?;
         let f = self.op_arg(f, env).ok()?;
+        if self.is_non_operator_arg(&op, env) || self.is_non_operator_arg(&f, env) {
+            return None;
+        }
         self.try_speculative(|this| {
             let max_elems = this.max_fold_unroll_elems();
             let s = this.expr(set, env, st);
@@ -141,6 +144,9 @@ impl Lowerer<'_> {
     pub(super) fn typed_fold_set(&mut self, args: &[hir::Expr], env: &LEnv, st: &St) -> Option<Expr> {
         let [op, base, set] = args else { return None };
         let op = self.op_arg(op, env).ok()?;
+        if self.is_non_operator_arg(&op, env) {
+            return None;
+        }
         self.try_speculative(|this| {
             let s = this.expr(set, env, st);
             this.sum_fold(&op, base, None, s, env, st)
@@ -194,7 +200,7 @@ impl Lowerer<'_> {
     pub(super) fn typed_fold_function_on_set(&mut self, args: &[hir::Expr], env: &LEnv, st: &St) -> Option<Expr> {
         let [op, base, fun, indices] = args else { return None };
         let op = self.op_arg(op, env).ok()?;
-        if self.is_literal_op(&op, env) {
+        if self.is_non_operator_arg(&op, env) {
             return None;
         }
         self.try_speculative(|this| this.typed_fold_function_on_set_inner(&op, base, fun, indices, env, st))
@@ -407,7 +413,7 @@ impl Lowerer<'_> {
     pub(super) fn typed_fold_function(&mut self, args: &[hir::Expr], env: &LEnv, st: &St) -> Option<Expr> {
         let [op, base, fun] = args else { return None };
         let op = self.op_arg(op, env).ok()?;
-        if self.is_literal_op(&op, env) {
+        if self.is_non_operator_arg(&op, env) {
             return None;
         }
         self.try_speculative(|this| {
@@ -537,14 +543,16 @@ impl Lowerer<'_> {
         })
     }
 
-    /// `op` is a lambda or user operator whose body is a bare numeric or
-    /// string literal, which TLC's native overrides reject upfront
-    /// (`Interp::native_op_val`).
-    pub(super) fn is_literal_op(&self, op: &LOp, env: &LEnv) -> bool {
+    /// `op` is a lambda/user operator whose body is a bare numeric or string
+    /// literal, or a `.cfg` value-bound operator reference — all of which
+    /// TLC's native overrides reject upfront (`Interp::native_op_val`).
+    pub(super) fn is_non_operator_arg(&self, op: &LOp, env: &LEnv) -> bool {
         match op {
             LOp::Lambda(_, body, _) => matches!(&*body.kind, H::Num(_) | H::Str(_)),
-            LOp::Ref(OpRef::Def(d)) => self.def_target(*d, env).is_some_and(|(_, body, _, _)| matches!(&*body.kind, H::Num(_) | H::Str(_))),
-            _ => false,
+            LOp::Ref(r) => {
+                self.ip.fixed_op_value(*r).is_some()
+                    || matches!(r, OpRef::Def(d) if self.def_target(*d, env).is_some_and(|(_, body, _, _)| matches!(&*body.kind, H::Num(_) | H::Str(_))))
+            }
         }
     }
 

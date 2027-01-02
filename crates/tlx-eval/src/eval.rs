@@ -1104,6 +1104,15 @@ impl Interp {
     /// what the literal body gives anyway.)
     pub(crate) fn native_op_val(&self, e: &Expr, env: &Env, which: &str, name: &str, span: Span) -> EResult<OpVal> {
         let op = self.op_val(e, env)?;
+        if let OpVal::Ref(r) = &op {
+            if let Some(v) = self.fixed_op_value(*r) {
+                return Err(EvalError::of_kind(
+                    tlx_runtime::ErrorKind::ArgumentError,
+                    format!("The {which} argument of {name} should be an operator, but instead it is: {v}"),
+                )
+                .with_span(span));
+            }
+        }
         let body = match &op {
             OpVal::Lambda(lam) => Some(&lam.body),
             OpVal::Ref(OpRef::Def(d)) if !self.def_redirect.contains_key(d) && self.prog.defs[d.idx()].builtin.is_none() => {
@@ -1241,16 +1250,21 @@ impl Interp {
                 if args.is_empty() {
                     return self.call_def(d, env, cx, span);
                 }
-                if let Some(v) = self.def_value.get(&d) {
+                if let Some(v) = self.def_value(d) {
                     return Ok(v.clone());
                 }
                 let d = self.redirect_def(d);
                 if let Some(b) = self.prog.defs[d.idx()].builtin {
-                    return self.builtin(b, args, env, cx, span);
+                    return if self.prog.is_original_clone(d) {
+                        self.builtin_raw(b, args, env, cx, span)
+                    } else {
+                        self.builtin(b, args, env, cx, span)
+                    };
                 }
                 self.call_def_with_args(d, args, env, cx, span)
             }
             OpRef::Const(c) => match &self.consts[c.idx()] {
+                Some(ConstVal::Value(v)) => Ok(v.clone()),
                 Some(ConstVal::Op(r)) => self.apply(*r, args, env, cx, span),
                 Some(ConstVal::Table(_)) => {
                     let vs = args.iter().map(|a| self.eval(a, env, cx)).collect::<EResult<Vec<_>>>()?;
@@ -1292,13 +1306,18 @@ impl Interp {
 
     /// Apply a cfg-overridden standard-module definition (`Seq <- LimitedSeq`).
     pub(crate) fn apply_overridden(self: &Arc<Self>, d: DefId, args: &[Expr], env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
-        if let Some(v) = self.def_value.get(&d) {
+        if let Some(v) = self.def_value(d) {
             return Ok(v.clone());
         }
         let t = self.redirect_def(d);
-        // (`\o <- +`: a native target is applied natively.)
+        // (`\o <- +`: a native target is applied natively; a detached clone
+        // preserves the original builtin without re-applying scoped overrides.)
         if let Some(b) = self.prog.defs[t.idx()].builtin {
-            return self.builtin(b, args, env, cx, span);
+            return if self.prog.is_original_clone(t) {
+                self.builtin_raw(b, args, env, cx, span)
+            } else {
+                self.builtin(b, args, env, cx, span)
+            };
         }
         if args.is_empty() {
             return self.call_def(t, env, cx, span);
@@ -1362,9 +1381,16 @@ impl Interp {
         let (params, body, base): (Vec<LocalId>, Expr, Env) = match o {
             OpVal::Lambda(lam) => (lam.params.to_vec(), lam.body.clone(), lam.env.clone()),
             OpVal::Ref(OpRef::Def(d)) => {
+                if let Some(v) = self.def_value(*d) {
+                    return Ok(v.clone());
+                }
                 let d = self.redirect_def(*d);
                 if let Some(b) = self.prog.defs[d.idx()].builtin {
-                    return self.builtin_values(b, &args, cx, span);
+                    return if self.prog.is_original_clone(d) {
+                        self.builtin_values_raw(b, &args, cx, span)
+                    } else {
+                        self.builtin_values(b, &args, cx, span)
+                    };
                 }
                 let DefKind::Op(body) = &self.prog.defs[d.idx()].kind else {
                     return Err(EvalError::at("operator argument is not an operator definition", span));
@@ -1373,6 +1399,7 @@ impl Interp {
             }
             OpVal::Ref(OpRef::Builtin(b)) => return self.builtin_values(*b, &args, cx, span),
             OpVal::Ref(OpRef::Const(c)) => match &self.consts[c.idx()] {
+                Some(ConstVal::Value(v)) => return Ok(v.clone()),
                 Some(ConstVal::Op(r)) => return self.apply_opval_values(&OpVal::Ref(*r), args, cx, span),
                 Some(ConstVal::Table(_)) => return self.apply_const_table(*c, &args, span),
                 _ => return Err(EvalError::at("unassigned operator constant", span)),

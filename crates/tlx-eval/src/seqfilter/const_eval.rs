@@ -225,9 +225,9 @@ impl Compiler<'_> {
         }
         let def = &self.ip.prog.defs[t.idx()];
         if let Some(b) = def.builtin {
-            return match self.ip.builtin_override(b) {
-                Some(ov) if ov != t => !self.string_makers.def(ov) && self.is_pure_const_def_id(ov),
-                _ => self.ip.constant_level_builtin(b),
+            return match self.ip.def_builtin_override(t, b) {
+                Some(ov) => !self.string_makers.def(ov) && self.is_pure_const_def_id(ov),
+                None => self.ip.constant_level_builtin(b),
             };
         }
         self.ip.def_pure[t.idx()] && !self.ip.def_effectful_strict[t.idx()] && !matches!(def.kind, DefKind::Pending)

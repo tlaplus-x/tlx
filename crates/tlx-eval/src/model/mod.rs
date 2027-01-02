@@ -268,12 +268,12 @@ fn possible_preds(ip: &Interp, cfg: &Config) -> EResult<Vec<Possible>> {
     let mut out = Vec::new();
     for name in &cfg.possible {
         let target = subst_target(ip, name).unwrap_or(name);
-        let d = ip.root_def(target).ok_or_else(|| {
+        let d = ip.section_def(ip.root_def(target).ok_or_else(|| {
             EvalError::config(
                 ConfigErrorKind::ConfigGeneral,
                 format!("The possible {name} specified in the configuration file is not defined in the specification."),
             )
-        })?;
+        })?);
         let def = &ip.prog.defs[ip.redirect_def(d).idx()];
         if !def.params.is_empty() {
             return Err(EvalError::config(
@@ -305,17 +305,18 @@ fn subst_target<'a>(ip: &'a Interp, name: &str) -> Option<&'a str> {
 }
 
 /// A 0-ary use of the root definition `name` named by the cfg (after applying
-/// a `<-` substitution, if any), or `None` when the spec does not define the
-/// target.
+/// a plain `<-` substitution, if any, and bypassing module-scoped body
+/// overrides on the top-level section definition itself via `section_def`), or
+/// `None` when the spec does not define the target.
 fn optional_def_ref(ip: &Interp, name: &str) -> Option<Expr> {
     let target = subst_target(ip, name).unwrap_or(name);
-    let d = ip.root_def(target)?;
+    let d = ip.section_def(ip.root_def(target)?);
     let span = ip.prog.defs[d.idx()].span;
     Some(Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: Vec::new() }, span))
 }
 
 /// A required 0-ary use of the root definition `name` named by the cfg
-/// (after applying a `<-` substitution, if any).
+/// (after applying a plain `<-` substitution, if any).
 fn def_ref(ip: &Interp, name: &str) -> EResult<Expr> {
     optional_def_ref(ip, name).ok_or_else(|| {
         EvalError::config(ConfigErrorKind::ConfigGeneral, format!("The configuration refers to `{name}`, which is not defined by the spec"))
@@ -326,14 +327,11 @@ fn def_refs(ip: &Interp, names: &[String]) -> EResult<Vec<Expr>> {
     names.iter().map(|n| def_ref(ip, n)).collect()
 }
 
-/// True when `name` denotes the value `TRUE`: a root constant the
-/// configuration values `TRUE`, or a constant substituted for by one. TLC
-/// looks such a name up in `defns` as a boolean value, so an INVARIANT,
-/// PROPERTY or CONSTRAINT naming it is accepted (with a warning) and then
-/// dropped.
+/// Shared predicate (`Config::is_true_const`) reporting whether `name` denotes
+/// `TRUE` in TLC's root `defns` and is dropped from INVARIANT/PROPERTY/
+/// CONSTRAINT/ACTION_CONSTRAINT sections.
 fn cfg_true_const(ip: &Interp, name: &str) -> bool {
-    let valued_true = |n: &str| matches!(ip.cfg.last_constant_value(n), Some(tlx_front::cfg::CfgValue::Bool(true)));
-    valued_true(name) || subst_target(ip, name).is_some_and(valued_true)
+    ip.cfg.is_true_const(name)
 }
 
 /// The behavior spec the configuration gives (TLC's Init/Next, from INIT and
@@ -575,12 +573,12 @@ impl InterpModel {
             .iter()
             .map(|n| {
                 let target = subst_target(&ip, n).unwrap_or(n);
-                let d = ip.root_def(target).ok_or_else(|| {
+                let d = ip.section_def(ip.root_def(target).ok_or_else(|| {
                     EvalError::config(
                         ConfigErrorKind::ConfigGeneral,
                         format!("The configuration refers to `{n}`, which is not defined by the spec"),
                     )
-                })?;
+                })?);
                 let def = &ip.prog.defs[ip.redirect_def(d).idx()];
                 if !def.params.is_empty() {
                     return Err(EvalError::config(
@@ -592,9 +590,9 @@ impl InterpModel {
             })
             .collect::<EResult<Vec<_>>>()?;
         for (module, oper) in &cfg.cli_postconditions {
-            let d = ip.prog.lookup_module_def(module, oper).ok_or_else(|| {
+            let d = ip.section_def(ip.prog.lookup_module_def(module, oper).ok_or_else(|| {
                 EvalError::config(ConfigErrorKind::ConfigGeneral, format!("The postcondition {oper} in module {module} is not defined."))
-            })?;
+            })?);
             let def = &ip.prog.defs[ip.redirect_def(d).idx()];
             if !def.params.is_empty() {
                 return Err(EvalError::config(

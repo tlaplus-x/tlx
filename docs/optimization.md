@@ -72,26 +72,43 @@ negative mutation checks are explicit.
 
 State `CONSTRAINT` predicates, implied-init `PROPERTY` conjuncts, and `.cfg` substitutions are
 covered across all certified checking projections and automatic symmetry families via connected
-`ConstrainedCertificate` proofs. Besides pure zero-arity `CONSTANT C <- Def`, a certified lowering
-applies the pure, non-recursive, arity-preserving **definition overrides** the runtime applies:
-`Def <- OtherDef` (including builtin definitions such as `Nat <- BoundedNat`), parameterized
-`CONSTANT C(_, ...) <- Def`, and chains `A <- B <- C` (resolved to the terminal definition, cycles
-refused). The opaque recursive dependency walk used by the projection rules follows the same
-redirects, so an override cannot hide a live variable. Each applied use site is recorded as an
-alpha-canonical `defSubstAppliedCanonical` expansion and cross-checked against an independent
+`ConstrainedCertificate` proofs. Besides pure zero-arity `CONSTANT C <- target` (including chains
+of zero-arity constants terminating in a pure builtin, an un-overridden zero-arity definition, or
+an un-substituted constant, with cycles refused), a certified lowering applies the pure,
+non-recursive, arity-preserving **single-hop definition overrides** the runtime applies:
+unqualified `Def <- OtherDef` (including pure non-variadic builtin definitions such as
+`Nat <- BoundedNat`), parameterized `CONSTANT C(_, ...) <- Def`, and eligible module-scoped
+`Def <- [M] OtherDef` on un-parameterized module instances. The opaque recursive dependency walk
+used by the projection rules follows the same redirects, so an override cannot hide a live
+variable. Each applied use site is recorded as an alpha-canonical `defSubstAppliedCanonical`
+expansion (qualifying module-scoped sites as `[M]Def`) and cross-checked against an independent
 re-derivation from `.cfg` (`defSubstDeclared`): Lean checks their equality
 (`def_subst_bindings_match`), lifts both the ordinary and constrained certificates across the
 binding equality via `const_subst_certificate` / `const_subst_constrained_certificate`
 (`def_subst_sound` / `def_subst_constrained_sound`), and bundles them in
 `certificate_with_overrides` (including composed constrained certificates such as
-`GeneratedFieldSymmetry` and `GeneratedThresholdSymmetry`). A declared expansion that mismatches
-what the lowering applied, a cyclic override, or a recursive replacement target refuses
-certification. A zero-arity definition the configuration assigns a literal (`Def = value`) is
-lowered the same way by the equivariant symmetry emitter: the runtime binds the literal to the
-OpDefNode every copy shares, so the certified normalization splices it in as a configured-value
-leaf instead of running the shadowed body, and records one obligation per applied use site. The
-projection emitters, and module-scoped, doubly-bound, impure, recursive or arity-changing
-overrides, remain outside the certified subset. `ACTION_CONSTRAINT`
+`GeneratedFieldSymmetry` and `GeneratedThresholdSymmetry`). Matching TLC's single-hop semantics,
+certification fails closed whenever any definition redirect, builtin override, or zero-arity or
+parameterized `CONSTANT` substitution targets a definition that itself carries a definition,
+value, or builtin override (chained/detached targets such as `F <- G` with `G <- [M] H` or
+`Size <- Len` with `Len <- [Sequences] Limit`, as well as cycles), or whenever any top-level
+`.cfg` section head (`INIT`, `NEXT`, `SPECIFICATION`, `INVARIANT`, `PROPERTY`, `CONSTRAINT`,
+`ACTION_CONSTRAINT`, `VIEW`, `SYMMETRY`, `ALIAS`, `POSTCONDITION`, `_POSSIBLE`) carries a
+module-scoped `[M]` override (whose direct section-body evaluation differs from nested calls). A
+declared expansion that mismatches what the lowering applied, a recursive or impure replacement
+target, a parameterized-instance module-scoped override, a value-target definition/operator `<-`
+substitution (such as `F <- FALSE`), an `Op(a) = v` operator-value binding, or a
+doubly-bound/conflicting or arity-changing override likewise refuses certification. A zero-arity
+non-builtin definition the configuration assigns a literal (`Def = value` or eligible
+un-parameterized `Def = [M] value`, when not a module-scoped section head or referenced as an
+overridden target) is lowered the same way by the equivariant symmetry (`EquivSymCertificate`,
+`SubgroupSymCertificate`, `TemporalSymCertificate`), fresh-slot allocator symmetry
+(`FreshAllocSymCertificate`), and tau-confluence (`ConfluenceCertificate`,
+`ConfluenceSymCertificate`) emitters: the runtime binds the literal to the definition's
+copies/entries, so certified normalization splices it in as a configured-value leaf instead of
+running the shadowed body, and records one obligation per applied use site. State-projection
+emitters, choice-irrelevant symmetry, `stubborn-por`, and `sweep-line-progress` keep refusing
+`Def = value` / `Def = [M] value` bindings. `ACTION_CONSTRAINT`
 predicates and `[][A]_sub` action `PROPERTY` conjuncts are additionally covered by
 `DerivedStateCertificate`, `ErasureCertificate`, `EquivSymCertificate`, `ChooseSymCertificate`, `FreshAllocSymCertificate`,
 `ErasedEquivCertificate`, `FieldCertificate`, `FieldSymCertificate`,
@@ -108,9 +125,11 @@ Temporal/liveness properties are certified for memoryless unobserved-variable er
 (`ErasedTemporalCertificate.lean`) and Konnov–Widder message counting
 (`MessageCountCertificate.lean` standalone, and `MessageCountSymCertificate.lean` composed with
 equivariant temporal symmetry), and remain outside the other state-projection families; `ALIAS`,
-`POSTCONDITION`, `_POSSIBLE`, `Def = value` overrides (which only the equivariant symmetry emitter
-lowers), and module-scoped/cyclic/impure/arity-changing `<-` overrides remain outside the certified
-projection subset.
+`POSTCONDITION`, `_POSSIBLE`, `Def = value` / `Def = [M] value` literal definition overrides
+(lowered only by equivariant/fresh-alloc symmetry and tau-confluence), and refused `<-` overrides
+(overridden/chained targets, module-scoped top-level section heads, parameterized-instance
+module-scoped overrides, value-target `<-`, doubly-bound, cyclic, recursive, impure, or
+arity-changing overrides) remain outside the certified projection subset.
 Explicit non-identity user `VIEW` declarations retain TLC's contract and decline automatic
 projection, while a full-retention bijective `IdentityTuple` `VIEW` (such as `View == <<vars>>`)
 is treated identically to no `VIEW` for projections and symmetry. A user `VIEW` that is a
@@ -1223,7 +1242,7 @@ forward-stratum successors were staged before the violation and their stratum ne
   states, `<= 65,536` enumerated states, `25 ms`) witnesses at least two reachable strata.
 - **Refusals & Trusted Computing Base (TCB):** fails closed on `-tlc`, `-noproject`, temporal /
   liveness properties, representative-ordered runs, `TLCExt!Trace`, `_POSSIBLE`, `POSTCONDITION`,
-  `ALIAS`, `OrderedProjection`, lowered `-maxSetSize`, `.cfg` zero-arity `Def = value` bindings,
+  `ALIAS`, `OrderedProjection`, lowered `-maxSetSize`, `.cfg` zero-arity `Def = value` / `Def = [M] value` bindings,
   transitive order-sensitive/stateful effects (`TLCGet("level")`, `TLCGet`/`TLCSet`, `Print`,
   randomness, I/O) in `Init`/`Next`/checks/`VIEW`, constant (single-stratum) measures, and any
   runtime regress (which aborts fail-closed with a concrete `ModelError` trace). HIR lowering and

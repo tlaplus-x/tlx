@@ -621,9 +621,9 @@ impl Interp {
                     return is_cheap_value(v);
                 }
                 if let Some(b) = self.ip.prog.defs[t.idx()].builtin {
-                    return match self.ip.builtin_override(b) {
-                        Some(ov) if ov != t => self.check_def(ov, env, cx, depth + 1, Flags { dotdot: false, ..flags }),
-                        _ => self.ip.def_cheap_actual[t.idx()],
+                    return match self.ip.def_builtin_override(t, b) {
+                        Some(ov) => self.check_def(ov, env, cx, depth + 1, Flags { dotdot: false, ..flags }),
+                        None => self.ip.def_cheap_actual[t.idx()],
                     };
                 }
                 if self.ip.def_const[t.idx()] {

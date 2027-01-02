@@ -1223,10 +1223,11 @@ impl Program {
     /// not be (or contain conjuncts that are) actions.
     pub fn check_cfg_levels(&mut self, cfg: &tlx_front::cfg::Config) -> Option<CfgLevelError> {
         let resolve = |p: &mut Program, name: &str| -> Option<DefId> {
-            // A cfg replacement `Inv <- Other` names the definition used.
+            // A cfg replacement `Inv <- Other` names the definition used;
+            // value-bound targets are constants, not action-level definitions.
             let target = cfg.last_constant_subst(name).unwrap_or(name);
-            match p.lookup_root(target)? {
-                RootSymbol::Def(d) => Some(d),
+            match p.cfg_rhs(cfg, target)? {
+                super::CfgRhs::Def(d) => Some(d),
                 _ => None,
             }
         };

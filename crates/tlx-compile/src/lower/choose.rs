@@ -63,9 +63,12 @@ impl Lowerer<'_> {
         }
         match &*e.kind {
             H::Apply { op: OpRef::Def(d), args } if args.len() == 1 && matches!(&*args[0].kind, H::Local(l) if *l == f) => {
+                if self.ip.fixed_op_value(OpRef::Def(*d)).is_some() {
+                    return false;
+                }
                 let d = self.ip.redirect_def(*d);
                 let def = &self.ip.prog.defs[d.idx()];
-                if def.builtin.is_some() || def.params.len() != 1 {
+                if def.builtin.is_some() || self.ip.has_def_value(d) || def.params.len() != 1 {
                     return false;
                 }
                 let DefKind::Op(body) = &def.kind else { return false };
