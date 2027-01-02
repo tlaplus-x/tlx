@@ -1417,9 +1417,10 @@ impl InterpModel {
             .map_err(|e| self.error(e).within(tlx_runtime::ErrorContext::ActionProperty(self.action_prop_names[i].clone())))
     }
 
-    /// Evaluate the ASSUME declarations (TLC does this before model checking).
+    /// Evaluate executable `ASSUME` and `ASSUMPTION` declarations (`AXIOM` is
+    /// skipped, matching TLC's `Tool.checkAssumptions` / `AssumeNode.getIsAxiom`).
     pub fn check_assumes(&self) -> Result<(), ModelError> {
-        for a in &self.ip.prog.assumes {
+        for a in self.ip.prog.executable_assumes() {
             match self.ip.eval_bool(a, &Env::default(), &Ctx::NONE) {
                 Ok(true) => {}
                 Ok(false) => {

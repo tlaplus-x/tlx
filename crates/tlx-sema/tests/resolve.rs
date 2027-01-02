@@ -73,7 +73,7 @@ fn hir_arena_indexes_applications_and_nested_expressions() {
         }
     }
     for assume in &prog.assumes {
-        check(&prog, assume);
+        check(&prog, &assume.expr);
     }
     let synthetic = tlx_sema::hir::Expr::new(ExprKind::Num(42), Default::default());
     assert!(prog.expr_id(&synthetic).is_none());

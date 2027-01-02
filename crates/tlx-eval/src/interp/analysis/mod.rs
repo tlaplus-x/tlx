@@ -134,22 +134,23 @@ impl Interp {
     }
 
     /// Visit every top-level expression across all program definitions (and
-    /// `ASSUME` formulas when `include_assumes` is `true`).
+    /// executable `ASSUME`/`ASSUMPTION` formulas when `include_assumes` is `true`).
     pub(super) fn for_each_prog_expr(&self, include_assumes: bool, mut f: impl FnMut(&Expr)) {
         for def in &self.prog.defs {
             for_each_def_expr(&def.kind, &mut f);
         }
         if include_assumes {
-            for e in &self.prog.assumes {
+            for e in self.prog.executable_assumes() {
                 f(e);
             }
         }
     }
 
     /// Return `true` if `f` holds on any top-level expression in the program's
-    /// definitions (and `ASSUME` formulas when `include_assumes` is `true`).
+    /// definitions (and executable `ASSUME`/`ASSUMPTION` formulas when
+    /// `include_assumes` is `true`).
     pub(super) fn any_prog_expr(&self, include_assumes: bool, mut f: impl FnMut(&Expr) -> bool) -> bool {
-        if include_assumes && self.prog.assumes.iter().any(&mut f) {
+        if include_assumes && self.prog.executable_assumes().any(&mut f) {
             return true;
         }
         self.prog.defs.iter().any(|def| {

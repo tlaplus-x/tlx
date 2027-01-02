@@ -151,7 +151,11 @@ interpreter.
    modules that are INSTANCEd with CONSTANT/VARIABLE (`ModuleNode.processConstantDefns`); per
    module first the `C <- Def` replacements of 0-ary constants, then the constant-level 0-ary
    definitions in declaration order (`getOpDefs`, LOCAL included; a named 0-ary INSTANCE
-   contributes `I!D` at its position); evaluation errors are ignored. Then ASSUME, Init, and
+   contributes `I!D` at its position); evaluation errors are ignored. Then executable assumptions
+   (`ASSUME` and `ASSUMPTION` in the root module and its `EXTENDS` closure, in declaration
+   traversal order — `AXIOM` declarations are validated by SANY's scope, label, literal, and
+   constant-level checks but skipped at startup per `SpecProcessor.java:537-545` /
+   `AssumeNode.getIsAxiom()`), Init, and
    during the search (one worker) for each generated successor: constraints, invariants (of new
    states), action properties, then the next successor. With several workers this order is a race
    (compat.md D-9).
@@ -695,9 +699,12 @@ ndJson*`; no effect on state counts. tlx: `tlx-eval/src/natives/json.rs`.
 14. FP collisions: TLC's `distinct` counts 64-bit fingerprints; collisions are improbable but
     possible, so exact deduplication could in theory report more.
 15. Duplicate initial states count in `generated` ("N states generated, with M of them distinct").
-16. An ASSUME that fails to evaluate (rather than being false) reports "Evaluating assumption
-    <location> failed.\n<error>" with the same exit code as a false assumption,
-    VIOLATION_ASSUMPTION (10), as does a failing `Assert` (`EC.java:423-429`).
+16. An `ASSUME` or `ASSUMPTION` that fails to evaluate (rather than being false) reports
+    "Evaluating assumption <location> failed.\n<error>" with the same exit code as a false
+    assumption, VIOLATION_ASSUMPTION (10), as does a failing `Assert` (`EC.java:423-429`).
+    `AXIOM` declarations are never evaluated at startup (`AssumeNode.getIsAxiom()`), though they
+    remain subject to SANY name, label, literal, and constant-level checks (and a named `AXIOM`
+    still evaluates if referenced by an executable formula).
 17. **Operators whose body is a number or string literal passed as arguments** (`LAMBDA x : 2`,
     `Op(x) == "a"`; parentheses are transparent, `-2` is not a literal): SANY's literal nodes carry
     their value (`SpecProcessor.processConstants`), and `SymbolNodeValueLookupProvider.lookup`

@@ -671,7 +671,7 @@ fn def_id_zero_let_cache_does_not_collide_with_except_at() {
         }
         assert!(ip.is_let_cacheable(DefId(a_idx as u32)), "case {i}: `a` must be a cacheable 0-ary LET");
         assert_eq!(ip.prog.assumes.len(), 1, "case {i}: expected one ASSUME");
-        let assume_expr = &ip.prog.assumes[0];
+        let assume_expr = &ip.prog.assumes[0].expr;
         assert!(ip.prog.expr_id(assume_expr).is_some(), "case {i}: assume expression is in arena");
         // Exercise both `code.rs` (arena root) and `eval_tree` (detached LHS
         // `EXCEPT`/`LET` expression, plus detached root).

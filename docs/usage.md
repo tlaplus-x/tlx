@@ -1162,7 +1162,7 @@ Same as TLC (`EC.ExitStatus`):
 | 0 | Success (also a successful simulation) |
 | 1 | `-checksymmetry` found a symmetry witness, or `tlx parse` found syntax errors |
 | 2 | Command-line error (tlx specific) |
-| 10 | An `ASSUME` is false; the `POSTCONDITION` is false |
+| 10 | An `ASSUME` or `ASSUMPTION` is false or fails to evaluate (`AXIOM` is validated at load time and skipped at startup); the `POSTCONDITION` is false |
 | 11 | Deadlock |
 | 12 | An invariant is violated |
 | 13 | A temporal property is violated (liveness), an action property is violated, a `PROPERTY` is violated by an initial state |

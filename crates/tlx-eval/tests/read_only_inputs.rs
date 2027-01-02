@@ -133,6 +133,21 @@ fn a_writer_only_in_an_assume_is_detected() {
     assert!(!f.ip.is_pure_def(f.read), "Read is volatile when an ASSUME writes");
 }
 
+#[test]
+fn assumption_writer_is_detected_and_anonymous_axiom_is_ignored() {
+    let _lock = serialize();
+    let f_assump = fixture("ASSUMPTION JsonSerialize(P, <<1>>)");
+    assert!(!f_assump.ip.inputs_immutable(), "an ASSUMPTION that writes is still a write");
+    assert!(!f_assump.ip.is_pure_def(f_assump.read), "Read is volatile when an ASSUMPTION writes");
+
+    let f_axiom = fixture("AXIOM JsonSerialize(P, <<1>>)");
+    assert!(f_axiom.ip.inputs_immutable(), "an anonymous AXIOM never executes and must not taint inputs_immutable");
+    assert!(f_axiom.ip.is_pure_def(f_axiom.read), "Read stays pure when only an anonymous AXIOM mentions a writer");
+
+    let f_named_axiom = fixture("AXIOM W == JsonSerialize(P, <<1>>)");
+    assert!(!f_named_axiom.ip.inputs_immutable(), "a named AXIOM binds a callable def in prog.defs");
+}
+
 /// A `.cfg` that redirects a user operator to a writer
 /// (`CONSTANTS Write <- JsonSerialize`).
 #[test]

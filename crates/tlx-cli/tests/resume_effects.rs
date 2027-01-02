@@ -286,8 +286,10 @@ fn assume_only_write_then_read_is_not_cached() {
 EXTENDS Naturals, Sequences, TLC, Json
 ASSUME JsonSerialize("out.json", <<1>>)
 ASSUME JsonDeserialize("out.json") = <<1>>
-ASSUME JsonSerialize("out.json", <<2>>)
-ASSUME JsonDeserialize("out.json") = <<2>>
+ASSUMPTION JsonSerialize("out.json", <<2>>)
+ASSUMPTION Check == JsonDeserialize("out.json") = <<2>>
+AXIOM JsonSerialize("axiom_never.json", <<3>>)
+AXIOM NamedAx == JsonSerialize("named_axiom_never.json", <<4>>)
 VARIABLE x
 Init == x = 0
 Next == UNCHANGED x
@@ -296,6 +298,8 @@ Next == UNCHANGED x
     let dir = spec_dir("AssumeRead", spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
     for (env, args) in [(&[][..], &[][..]), (&[][..], &["-compile"][..]), (&[("TLX_NO_NATIVE", "1")][..], &["-compile"][..])] {
         run(&dir, "AssumeRead", env, args);
+        assert!(!dir.join("axiom_never.json").exists(), "anonymous AXIOM must not run JsonSerialize");
+        assert!(!dir.join("named_axiom_never.json").exists(), "unreferenced named AXIOM must not run JsonSerialize");
     }
 }
 

@@ -147,3 +147,22 @@ fn counter_rule_commutes_with_updates_and_preserves_observations_at_boundaries()
         }
     }
 }
+
+#[test]
+fn lower_skips_axiom_and_checks_assume_and_assumption() {
+    let cfg = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n").unwrap();
+    let lower_with = |tag: &str, decl: &str| {
+        let dir = tlx_testkit::TempDir::new(tag);
+        let src = format!(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE c\n{decl}\nInit == c = 0\nNext == c' = c + 1 \\/ UNCHANGED c\nInv == c <= 3\n====\n"
+        );
+        let path = dir.write("M.tla", &src);
+        let mut program = crate::Program::load(&path, &[]).unwrap();
+        lower::lower(&mut program, &cfg)
+    };
+
+    assert!(lower_with("opt-axiom-false", "AXIOM FALSE\nAXIOM Unb == \\A S : S = S").is_ok());
+    assert!(lower_with("opt-assume-true", "ASSUME TRUE\nASSUMPTION A == TRUE").is_ok());
+    assert!(lower_with("opt-assume-false", "ASSUME FALSE").is_err());
+    assert!(lower_with("opt-assumption-false", "ASSUMPTION A == FALSE").is_err());
+}

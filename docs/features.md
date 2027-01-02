@@ -152,7 +152,7 @@ says whether TLC has a Java override (`tlc2/module/*`).
 
 | Operator | TLC native | tlx | Remarks |
 |---|---|---|---|
-| `+ - * ^ < > <= >= \div % ..`, `Nat` | yes | native | 32-bit overflow errors (`+ * ^`), `% 0`, `\div 0` and `0^0` give TLC's messages (tested); a failing ASSUME exits with 10 as in TLC |
+| `+ - * ^ < > <= >= \div % ..`, `Nat` | yes | native | 32-bit overflow errors (`+ * ^`), `% 0`, `\div 0` and `0^0` give TLC's messages (tested); a failing `ASSUME` or `ASSUMPTION` exits with 10 as in TLC (`AXIOM` is validated at load time and skipped at startup; [tlc-semantics.md](tlc-semantics.md) section 1.3) |
 | `-.` (unary minus), `Int` | yes | native | `\div`/`%` agree on negative numbers |
 | `Real` | no | n/a | evaluated from the placeholder definition `Real == "Reals"` as TLC: `1 \in Real` is an error in both (tested); real literals are rejected at start-up |
 | `/`, `Infinity` | no | n/a | evaluated from the placeholder definition; both report an error (a `CHOOSE` over a non-enumerable range / unbounded CHOOSE; tested); no plans |

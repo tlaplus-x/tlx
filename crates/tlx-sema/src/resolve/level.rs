@@ -1006,7 +1006,7 @@ impl Program {
         }
         if check_root_assumes {
             for a in &self.assumes {
-                c.check_assume(a);
+                c.check_assume(&a.expr);
             }
         }
         for a in extra_assumes {

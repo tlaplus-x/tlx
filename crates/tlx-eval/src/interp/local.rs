@@ -182,8 +182,8 @@ impl SymTable {
                 DefKind::Pending => {}
             }
         }
-        for e in &prog.assumes {
-            t.add_expr(e);
+        for a in &prog.assumes {
+            t.add_expr(&a.expr);
         }
         t
     }

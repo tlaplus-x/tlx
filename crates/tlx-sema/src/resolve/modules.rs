@@ -8,7 +8,7 @@ use tlx_front::ast::{self, FileId};
 
 use super::{err, Env, InstId, ModIdx, ModInfo, ModuleOrigin, Program, SemaError, SourceFile, Sym, ROOT_CTX};
 use crate::builtins::{COMMUNITY_MODULES, STD_MODULES};
-use crate::hir::{DefId, RootSymbol};
+use crate::hir::{Assume, DefId, RootSymbol};
 
 impl Program {
     /// Parse `src` into a new `SourceFile`, seeding its token-text cache when
@@ -400,7 +400,9 @@ impl Program {
         false
     }
 
-    /// Resolve the ASSUMEs of `m` and its EXTENDS closure (in the root context).
+    /// Resolve the `ASSUME`, `ASSUMPTION`, and `AXIOM` declarations of `m` and
+    /// its `EXTENDS` closure (in the root context), preserving declaration
+    /// order and keyword provenance.
     pub(super) fn collect_assumes(&mut self, m: ModIdx, seen: &mut Vec<ModIdx>) {
         if seen.contains(&m) {
             return;
@@ -413,9 +415,9 @@ impl Program {
             }
         }
         for u in &ast.units {
-            if let ast::Unit::Assume { body, .. } = u {
-                if let Ok(e) = self.expr(&mut Env::new(ROOT_CTX, m), body) {
-                    self.assumes.push(e);
+            if let ast::Unit::Assume { kind, body, .. } = u {
+                if let Ok(expr) = self.expr(&mut Env::new(ROOT_CTX, m), body) {
+                    self.assumes.push(Assume { kind: *kind, expr });
                 }
             }
         }

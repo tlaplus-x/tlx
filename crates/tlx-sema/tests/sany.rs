@@ -1069,3 +1069,87 @@ fn qualified_proof_paths() {
         "Expected arity 1 but found operator of arity 0.",
     );
 }
+
+#[test]
+fn axiom_validation_and_executable_filtering() {
+    use tlx_sema::hir::{AssumeKind, ExprKind};
+
+    let assume_err = "Level error: assumptions must be level 0 (Constant),\nbut this one has level";
+
+    // AXIOM retains SANY constant-level, scope, RECURSIVE-section, label, and literal checks.
+    rejects("AXIOM x = 0", assume_err);
+    rejects("AXIOM A == x = 0", assume_err);
+    rejects("AXIOM x' = x", assume_err);
+    rejects("AXIOM []TRUE", assume_err);
+    rejects("RECURSIVE F(_)\nAXIOM TRUE\nF(n) == n", "An ASSUME may not appear within a recursive definition section.");
+
+    // Non-constant AXIOM inside INSTANCEd and nested modules is still rejected.
+    for (sub_axiom, expected_level) in
+        [("AXIOM y = 0", "level 1."), ("AXIOM Bad == y = 0", "level 1."), ("AXIOM y' = y", "level 2."), ("AXIOM []TRUE", "level 3.")]
+    {
+        let sub = format!("---- MODULE Sub ----\nVARIABLE y\n{sub_axiom}\n====\n");
+        let root = "---- MODULE M ----\nVARIABLE x\nI == INSTANCE Sub WITH y <- x\n====\n";
+        let es = load(&[("M", root), ("Sub", &sub)]).err().unwrap_or_else(|| panic!("expected rejection for {sub_axiom}"));
+        assert!(
+            es.iter().any(|e| e.contains(assume_err) && e.contains(expected_level)),
+            "{sub_axiom}: expected {expected_level}, got {es:?}"
+        );
+    }
+    rejects("---- MODULE Inner ----\nVARIABLE y\nAXIOM y = 0\n====", assume_err);
+
+    // Overflowing integer and decimal literals inside AXIOM are still rejected.
+    let big = load(&[("M", "---- MODULE M ----\nAXIOM 2147483648 = 0\n====\n")]).unwrap();
+    assert!(big.check_supported_literals().is_err());
+    let real = load(&[("M", "---- MODULE M ----\nAXIOM 1.5 = 1.5\n====\n")]).unwrap();
+    assert!(real.check_supported_literals().is_err());
+
+    // Named AXIOM binds as a definition (with labels), preserves ASSUME/PROVE,
+    // and duplicate names still warn while preserving both entries' kinds.
+    let (mut prog, ws) = load_warnings(&[(
+        "M",
+        "---- MODULE M ----\n\
+         AXIOM Lab == p :: TRUE\n\
+         AXIOM Dup == TRUE\n\
+         ASSUME Dup == FALSE\n\
+         THEOREM T == ASSUME NEW y PROVE y = y\n\
+         UseLab == Lab!p\n\
+         UseDup == Dup\n\
+         ====\n",
+    )]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol Dup."), "{ws:?}");
+    assert!(def_is_bool(&mut prog, "Dup", true));
+    assert!(prog.lookup_root("UseLab").is_some());
+    assert_eq!(prog.assumes.iter().map(|a| a.kind).collect::<Vec<_>>(), [AssumeKind::Axiom, AssumeKind::Axiom, AssumeKind::Assume]);
+    assert_eq!(prog.executable_assumes().count(), 1);
+
+    // Diamond EXTENDS visits each module once in order and executable_assumes
+    // filters out AXIOM while keeping ASSUME and ASSUMPTION.
+    let base = "---- MODULE Base ----\nAXIOM 1 = 1\nASSUME 2 = 2\n====\n";
+    let left = "---- MODULE Left ----\nEXTENDS Base\nASSUMPTION L == 3 = 3\n====\n";
+    let right = "---- MODULE Right ----\nEXTENDS Base\nAXIOM R == 4 = 4\nASSUME 5 = 5\n====\n";
+    let root = "---- MODULE M ----\nEXTENDS Left, Right\nAXIOM 6 = 6\nASSUME 7 = 7\n====\n";
+    let prog = load(&[("M", root), ("Left", left), ("Right", right), ("Base", base)]).unwrap();
+    let num_of = |e: &tlx_sema::hir::Expr| match &*e.kind {
+        ExprKind::Builtin { args, .. } => match &*args[0].kind {
+            ExprKind::Num(n) => *n,
+            k => panic!("expected lhs Num, got {k:?}"),
+        },
+        k => panic!("expected equality, got {k:?}"),
+    };
+    let all: Vec<(AssumeKind, i128)> = prog.assumes.iter().map(|a| (a.kind, num_of(&a.expr))).collect();
+    assert_eq!(
+        all,
+        [
+            (AssumeKind::Axiom, 1),
+            (AssumeKind::Assume, 2),
+            (AssumeKind::Assume, 3),
+            (AssumeKind::Axiom, 4),
+            (AssumeKind::Assume, 5),
+            (AssumeKind::Axiom, 6),
+            (AssumeKind::Assume, 7),
+        ]
+    );
+    let exec: Vec<i128> = prog.executable_assumes().map(num_of).collect();
+    assert_eq!(exec, [2, 3, 5, 7]);
+}
