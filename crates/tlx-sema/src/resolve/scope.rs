@@ -237,7 +237,7 @@ impl Program {
                     }
                 }
             }
-            ast::Unit::Assume { name: Some(name), body, span } | ast::Unit::Theorem { name, body, span } => {
+            ast::Unit::Assume { kind: _, name: Some(name), body, span } | ast::Unit::Theorem { name, body, span } => {
                 // Named assumptions and theorems can be referenced like definitions.
                 if !sb.names.contains_key(&name.name) {
                     let od = ast::OpDef { name: name.clone(), params: Vec::new(), body: body.clone(), local: false, span: *span };

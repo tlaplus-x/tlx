@@ -105,8 +105,11 @@ fn write_unit(s: &mut String, u: &Unit, depth: usize) {
             }
             s.push(')');
         }
-        Unit::Assume { name, body, .. } => {
-            s.push_str("(assume ");
+        Unit::Assume { kind, name, body, .. } => {
+            s.push_str(match kind {
+                AssumeKind::Assume => "(assume ",
+                AssumeKind::Axiom => "(axiom ",
+            });
             if let Some(n) = name {
                 let _ = write!(s, "{} ", n.name);
             }

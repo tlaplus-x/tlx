@@ -436,3 +436,165 @@ fn duplicate_variable_runs_actions_across_closure_jit_and_c() {
         "3 states generated, 2 distinct states found",
     );
 }
+
+#[test]
+fn axiom_self_loop_passes_and_assume_spellings_exit_10() {
+    // AXIOM FALSE and AXIOM L == FALSE pass across -tlc and default modes and
+    // every backend (ordinary and TLX_PRERUN_REUSE=0, closure, JIT, sync C, paranoid).
+    for (tag, decl) in [("axiom-anon", "AXIOM FALSE"), ("axiom-named", "AXIOM L == FALSE")] {
+        let dir = temp_dir(tag);
+        write_spec(&dir, decl);
+        for &(label, args, envs) in &crate::common::BACKENDS_WITH_PARANOID {
+            for (mode, run_fn) in [
+                ("tlc", check as fn(&Path, &[&str], &[(&str, &str)]) -> (i32, String)),
+                ("default", check_default as fn(&Path, &[&str], &[(&str, &str)]) -> (i32, String)),
+            ] {
+                let (code, out) = run_fn(&dir, args, envs);
+                assert_eq!(code, 0, "{tag} [{mode}/{label}]:\n{out}");
+                assert!(out.contains("Model checking completed. No error has been found."), "{tag} [{mode}/{label}]:\n{out}");
+                assert!(out.contains("2 states generated, 1 distinct states found"), "{tag} [{mode}/{label}]:\n{out}");
+            }
+        }
+        // Ordinary default-mode and -tlc -compile runs (without TLX_PRERUN_REUSE=0).
+        for (mode, (code, out)) in
+            [("tlc-compile", check(&dir, &["-compile"], &[])), ("default-compile", check_default(&dir, &["-compile"], &[]))]
+        {
+            assert_eq!(code, 0, "{tag} [{mode}]:\n{out}");
+            assert!(out.contains("Model checking completed. No error has been found."), "{tag} [{mode}]:\n{out}");
+        }
+    }
+
+    // Both ASSUME and ASSUMPTION (named and anonymous) still exit 10.
+    for (tag, decl) in [
+        ("assume-anon", "ASSUME FALSE"),
+        ("assume-named", "ASSUME L == FALSE"),
+        ("assumption-anon", "ASSUMPTION FALSE"),
+        ("assumption-named", "ASSUMPTION L == FALSE"),
+    ] {
+        let dir = temp_dir(tag);
+        write_spec(&dir, decl);
+        for (mode, (code, out)) in [
+            ("tlc-interp", check(&dir, &["-interp"], &[])),
+            ("tlc-compile", check(&dir, &["-compile"], &[])),
+            ("default-interp", check_default(&dir, &["-interp"], &[])),
+            ("default-compile", check_default(&dir, &["-compile"], &[])),
+        ] {
+            assert_eq!(code, 10, "{tag} [{mode}]: expected exit 10\n{out}");
+            assert!(out.contains("is false."), "{tag} [{mode}]:\n{out}");
+        }
+    }
+
+    // Non-constant AXIOM remains a SANY level error (exit 150).
+    let dir = temp_dir("axiom-level-err");
+    std::fs::write(dir.join("Spec.tla"), "---- MODULE Spec ----\nVARIABLE x\nAXIOM A == x = 0\nInit == x = 0\nNext == x' = x\n====\n")
+        .unwrap();
+    std::fs::write(dir.join("Spec.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    for (mode, (code, out)) in [("tlc", check(&dir, &[], &[])), ("default", check_default(&dir, &[], &[]))] {
+        assert_eq!(code, 150, "axiom level error [{mode}]: expected exit 150\n{out}");
+        assert!(out.contains("Level error: assumptions must be level 0 (Constant)"), "axiom level error [{mode}]:\n{out}");
+    }
+}
+
+#[test]
+fn axiom_skips_failing_and_effectful_bodies_while_following_assumes_run() {
+    // Failing and effectful AXIOMs (unbounded quantifier, div-by-zero, PrintT,
+    // JsonSerialize) are skipped with zero effects while named AXIOM labels and
+    // ASSUME/PROVE theorems remain intact.
+    let dir = temp_dir("axiom-no-effects");
+    std::fs::write(
+        dir.join("Spec.tla"),
+        "---- MODULE Spec ----\n\
+         EXTENDS Naturals, TLC, Json\n\
+         AXIOM Unbounded == \\A S : S = S\n\
+         AXIOM 1 \\div 0 = 0\n\
+         AXIOM PrintT(\"NO_AXIOM_PRINT\") /\\ FALSE\n\
+         AXIOM JsonSerialize(\"never.json\", <<1>>)\n\
+         AXIOM NamedFx == PrintT(\"NO_NAMED_AXIOM_PRINT\") /\\ JsonSerialize(\"never_named.json\", <<2>>)\n\
+         AXIOM Lab == p :: TRUE\n\
+         THEOREM Thm == ASSUME NEW y PROVE y = y\n\
+         VARIABLE x\n\
+         Init == Lab!p /\\ x = 0\n\
+         Next == x' = x\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("Spec.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    for (mode, (code, out)) in [
+        ("tlc-interp", check(&dir, &["-interp"], &[])),
+        ("tlc-compile", check(&dir, &["-compile"], &[("TLX_PRERUN_REUSE", "0")])),
+        ("default-compile", check_default(&dir, &["-compile"], &[("TLX_PRERUN_REUSE", "0")])),
+    ] {
+        assert_eq!(code, 0, "[{mode}]:\n{out}");
+        assert!(!out.contains("NO_AXIOM_PRINT"), "[{mode}]:\n{out}");
+        assert!(!out.contains("NO_NAMED_AXIOM_PRINT"), "[{mode}]:\n{out}");
+        assert!(!dir.join("never.json").exists(), "[{mode}]: anonymous AXIOM wrote file");
+        assert!(!dir.join("never_named.json").exists(), "[{mode}]: named AXIOM wrote file");
+    }
+
+    // An ignored failing AXIOM followed by a real failing ASSUME exits 10 on the ASSUME.
+    let dir_follow = temp_dir("axiom-then-failing-assume");
+    write_spec(
+        &dir_follow,
+        "EXTENDS Naturals, TLC\n\
+         AXIOM 1 \\div 0 = 0\n\
+         AXIOM PrintT(\"NO_AXIOM_BEFORE_FAIL\") /\\ FALSE\n\
+         ASSUME FALSE",
+    );
+    let (code, out) = check(&dir_follow, &[], &[]);
+    assert_eq!(code, 10, "{out}");
+    assert!(out.contains("line 5") && out.contains("is false."), "{out}");
+    assert!(!out.contains("NO_AXIOM_BEFORE_FAIL"), "{out}");
+
+    // Referencing a named AXIOM from an executable ASSUME still evaluates it.
+    let dir_ref = temp_dir("assume-refs-named-axiom");
+    write_spec(&dir_ref, "AXIOM Bad == FALSE\nASSUME Bad");
+    let (code, out) = check(&dir_ref, &[], &[]);
+    assert_eq!(code, 10, "{out}");
+    assert!(out.contains("line 3") && out.contains("is false."), "{out}");
+}
+
+#[test]
+fn diamond_extends_skips_axioms_and_runs_assumes_once_in_order() {
+    let dir = temp_dir("axiom-diamond-extends");
+    dir.write(
+        "Base.tla",
+        "---- MODULE Base ----\n\
+         EXTENDS TLC\n\
+         AXIOM BaseUnb == \\A S : S = S\n\
+         AXIOM PrintT(\"NO_BASE_AXIOM\") /\\ FALSE\n\
+         ASSUME PrintT(\"ORDER:BASE\") /\\ TRUE\n\
+         ====\n",
+    );
+    dir.write(
+        "Left.tla",
+        "---- MODULE Left ----\n\
+         EXTENDS Base\n\
+         ASSUMPTION LeftCheck == PrintT(\"ORDER:LEFT\") /\\ TRUE\n\
+         ====\n",
+    );
+    dir.write(
+        "Right.tla",
+        "---- MODULE Right ----\n\
+         EXTENDS Base\n\
+         AXIOM RightAx == PrintT(\"NO_RIGHT_AXIOM\") /\\ FALSE\n\
+         ASSUME PrintT(\"ORDER:RIGHT\") /\\ TRUE\n\
+         ====\n",
+    );
+    write_spec(&dir, "EXTENDS Left, Right\nAXIOM FALSE\nASSUME PrintT(\"ORDER:ROOT\") /\\ TRUE");
+    for (mode, (code, out)) in [
+        ("tlc-interp", check(&dir, &["-interp"], &[])),
+        ("tlc-compile", check(&dir, &["-compile"], &[("TLX_PRERUN_REUSE", "0")])),
+        ("default-interp", check_default(&dir, &["-interp"], &[])),
+        ("default-compile", check_default(&dir, &["-compile"], &[])),
+    ] {
+        assert_eq!(code, 0, "[{mode}]:\n{out}");
+        assert!(!out.contains("NO_BASE_AXIOM"), "[{mode}]:\n{out}");
+        assert!(!out.contains("NO_RIGHT_AXIOM"), "[{mode}]:\n{out}");
+        let order_lines: Vec<&str> = out.lines().filter(|l| l.contains("ORDER:")).collect();
+        assert_eq!(
+            order_lines,
+            ["\"ORDER:BASE\"", "\"ORDER:LEFT\"", "\"ORDER:RIGHT\"", "\"ORDER:ROOT\""],
+            "[{mode}] expected each executable assumption to run once in EXTENDS traversal order:\n{out}"
+        );
+    }
+}

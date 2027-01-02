@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-pub use tlx_front::ast::{FairnessKind, QuantKind, Span};
+pub use tlx_front::ast::{AssumeKind, FairnessKind, QuantKind, Span};
 
 use crate::builtins::Builtin;
 
@@ -83,6 +83,23 @@ pub enum DefKind {
     /// `f[x \in S] == body`: a (possibly recursive) function definition.
     /// Equivalent to `f == [x \in S |-> body]` where body may reference `f`.
     Fn { bounds: Vec<Bound>, body: Expr },
+}
+
+/// A resolved module-level assumption (`ASSUME`, `ASSUMPTION`, or `AXIOM`) of
+/// the root module or its `EXTENDS` closure.
+#[derive(Clone, Debug)]
+pub struct Assume {
+    pub kind: AssumeKind,
+    pub expr: Expr,
+}
+
+impl Assume {
+    /// Whether model checking evaluates this declaration at startup (`ASSUME`
+    /// and `ASSUMPTION` run; `AXIOM` is validated structurally and skipped at
+    /// runtime, matching TLC's `AssumeNode.getIsAxiom()`).
+    pub fn is_executable(&self) -> bool {
+        self.kind.is_executable()
+    }
 }
 
 /// Cheap to clone (shared); use `Arc::make_mut` on `kind` to rewrite.

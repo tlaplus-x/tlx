@@ -21,7 +21,7 @@ impl Program {
         self.index_defs_from(0);
         let mut indexed = HashMap::new();
         for assume in &mut self.assumes {
-            index(assume, &mut self.exprs, &mut indexed);
+            index(&mut assume.expr, &mut self.exprs, &mut indexed);
         }
     }
 

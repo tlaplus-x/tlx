@@ -370,8 +370,9 @@ pub struct Program {
     /// The variables of instantiated modules inside `ENABLED`
     /// (`ExprKind::InstVar`), qualified by their instance.
     pub inst_vars: Vec<VarInfo>,
-    /// ASSUME expressions of the root module and its EXTENDS closure.
-    pub assumes: Vec<Expr>,
+    /// Resolved `ASSUME`, `ASSUMPTION`, and `AXIOM` declarations of the root
+    /// module and its `EXTENDS` closure, in declaration traversal order.
+    pub assumes: Vec<Assume>,
     pub errors: Vec<SemaError>,
     /// Resolved warnings (e.g. SANY's duplicate declaration warnings); see
     /// `warnings` / `take_warnings`.
@@ -528,6 +529,12 @@ impl Program {
         } else {
             Err(p.take_load_errors())
         }
+    }
+
+    /// Executable startup assumption expressions (`ASSUME` and `ASSUMPTION`,
+    /// excluding `AXIOM`), in declaration traversal order.
+    pub fn executable_assumes(&self) -> impl Iterator<Item = &Expr> {
+        self.assumes.iter().filter(|a| a.is_executable()).map(|a| &a.expr)
     }
 
     /// Record a warning (e.g. SANY's duplicate declaration warning).

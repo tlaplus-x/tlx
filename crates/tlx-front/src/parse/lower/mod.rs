@@ -188,12 +188,21 @@ impl<'s> Lower<'s> {
                 out.push(self.definition(n, false, self.span(n)))
             }
             "assumption" => {
+                let mut c = n.walk();
+                let kind = match n.children(&mut c).find(|k| !k.is_extra()) {
+                    Some(k) if !k.is_named() && k.kind() == "AXIOM" => AssumeKind::Axiom,
+                    Some(k) if !k.is_named() && matches!(k.kind(), "ASSUME" | "ASSUMPTION") => AssumeKind::Assume,
+                    other => {
+                        self.err(n, format!("unexpected assumption keyword `{}`", other.map_or("<missing>", |k| k.kind())));
+                        AssumeKind::Assume
+                    }
+                };
                 let name = field(n, "name").map(|i| self.ident(i));
                 let body = match kids(n).into_iter().last() {
                     Some(b) if b.kind() != "def_eq" && Some(b) != field(n, "name") => self.expr(b),
                     _ => self.err_expr(n, "ASSUME without a body"),
                 };
-                out.push(Unit::Assume { name, body, span: self.span(n) })
+                out.push(Unit::Assume { kind, name, body, span: self.span(n) })
             }
             "module" => out.push(Unit::Module(self.module(n))),
             k => self.err(n, format!("unsupported module unit `{k}`")),

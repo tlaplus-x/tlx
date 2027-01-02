@@ -141,9 +141,33 @@ fn instances() {
 #[test]
 fn assumptions() {
     assert_eq!(
-        units("ASSUME a = 1\nASSUMPTION N == a \\in Nat\nAXIOM TRUE"),
-        ["(assume (= a 1))", "(assume N (\\in a Nat))", "(assume TRUE)"]
+        units("ASSUME a = 1\nASSUMPTION N == a \\in Nat\nAXIOM TRUE\nAXIOM A == a = 2"),
+        ["(assume (= a 1))", "(assume N (\\in a Nat))", "(axiom TRUE)", "(axiom A (= a 2))"]
     );
+}
+
+#[test]
+fn assumption_kind_uses_grammar_keyword_token_not_source_text() {
+    let m = module(
+        "ASSUME (* AXIOM *) \"AXIOM\" = \"AXIOM\"\n\
+         ASSUMPTION (* AXIOM *) N == \"AXIOM\" = \"AXIOM\"\n\
+         AXIOM (* ASSUME *) \"ASSUME\" = \"ASSUME\"\n\
+         AXIOM (* ASSUMPTION *) L == \"ASSUMPTION\" = \"ASSUMPTION\"",
+    );
+    let kinds: Vec<(AssumeKind, Option<&str>)> = m
+        .units
+        .iter()
+        .map(|u| match u {
+            Unit::Assume { kind, name, .. } => (*kind, name.as_ref().map(|id| id.name.as_ref())),
+            other => panic!("expected Unit::Assume, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [(AssumeKind::Assume, None), (AssumeKind::Assume, Some("N")), (AssumeKind::Axiom, None), (AssumeKind::Axiom, Some("L"))]
+    );
+    assert!(AssumeKind::Assume.is_executable() && !AssumeKind::Assume.is_axiom());
+    assert!(AssumeKind::Axiom.is_axiom() && !AssumeKind::Axiom.is_executable());
 }
 
 // --------------------------------------------------------------- literals

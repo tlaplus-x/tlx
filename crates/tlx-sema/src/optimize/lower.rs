@@ -62,7 +62,7 @@ pub(super) fn lower(program: &mut Program, cfg: &Config) -> Result<Model, Diagno
         return Err(Diagnostic::new("optimization requires state variables"));
     }
     let mut expander = Expander { program, constants, remaining: 100_000, stack: Vec::new() };
-    for assumption in &program.assumes {
+    for assumption in program.executable_assumes() {
         let e = expander.expand(assumption, &HashMap::new(), 0)?;
         if predicate(&e)? != Predicate::Bool(true) {
             return Err(Diagnostic::at(e.span, "ASSUME must reduce to TRUE in the supported constant fragment"));

@@ -774,7 +774,7 @@ impl Checker<'_> {
                         }
                     }
                 }
-                ast::Unit::Assume { name, body, span } => {
+                ast::Unit::Assume { kind: _, name, body, span } => {
                     section(self, *span, "An ASSUME", &pending);
                     // A named assumption is a definition (labels allowed).
                     if name.is_some() {

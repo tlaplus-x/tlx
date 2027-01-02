@@ -166,6 +166,27 @@ pub enum StepKind {
     Qed,
 }
 
+/// Keyword class introducing a module-level assumption (`Unit::Assume`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AssumeKind {
+    /// `ASSUME` or `ASSUMPTION` (checked by TLC / tlx at startup).
+    Assume,
+    /// `AXIOM` (validated like `ASSUME` by SANY, skipped at startup).
+    Axiom,
+}
+
+impl AssumeKind {
+    /// Whether this declaration was introduced by the `AXIOM` keyword.
+    pub fn is_axiom(self) -> bool {
+        matches!(self, AssumeKind::Axiom)
+    }
+
+    /// Whether model checking evaluates this declaration at startup.
+    pub fn is_executable(self) -> bool {
+        matches!(self, AssumeKind::Assume)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Unit {
     /// `CONSTANT a, F(_, _)`
@@ -177,8 +198,9 @@ pub enum Unit {
     Instance(Instance),
     /// `RECURSIVE F(_), G`
     Recursive(Vec<OpDecl>),
-    /// `ASSUME e` / `ASSUME Name == e`
+    /// `ASSUME e` / `ASSUME Name == e` (also `ASSUMPTION` and `AXIOM`).
     Assume {
+        kind: AssumeKind,
         name: Option<Ident>,
         body: Expr,
         span: Span,

@@ -159,8 +159,8 @@ impl Program {
                 DefKind::Pending => {}
             }
         }
-        for e in &self.assumes {
-            if let Some(bad) = find_hir(e) {
+        for a in &self.assumes {
+            if let Some(bad) = find_hir(&a.expr) {
                 return Err(bad);
             }
         }
