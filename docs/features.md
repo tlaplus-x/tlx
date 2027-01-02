@@ -85,7 +85,7 @@ behavior behind them is in [usage.md](usage.md), [scale.md](scale.md) and [desig
 | `-postCondition mod!oper` | POSTCONDITION on the command line | supported | repeatable; case-insensitive flag spelling (`-postcondition`); loads `mod` as an `EXTENDS` of the root module and checks 0-ary `oper` from `mod` |
 | `-difftrace` | print only the changed variables in traces | supported | State 1 prints in full (compat.md D-36); with `-view` the diffed fields are the VIEW's; in `-dump dot` the label is the diff and the `tooltip` the full state |
 | `-terse` | `Print` does not expand values | unsupported | |
-| `-view` | apply VIEW when printing states | supported | counterexamples and `-dump`, unless an `ALIAS` is configured |
+| `-view` | apply VIEW when printing states | supported | counterexamples and `-dump`, unless a resolved `ALIAS` is used (an unresolved or failing `ALIAS` falls back to `VIEW`) |
 | `-userFile file` | write user output (`Print`) to a file | unsupported | |
 | `-lncheck default\|final\|seqfinal` (hidden) | when liveness is checked | unsupported | tlx checks the recorded graph periodically during the search (from `TLX_LIVE_CHECK_FIRST`, default 250,000 expanded states, doubling thereafter) and once after the search; the flag itself is rejected |
 | `-dfid num` | iterative-deepening depth-first search | unsupported | |
@@ -130,7 +130,7 @@ ACTION_CONSTRAINT 2, POSTCONDITION 2.
 | `ACTION_CONSTRAINT(S)` | supported | |
 | `SYMMETRY` | supported | native permutations; the same warning as TLC when used with liveness. Without a declaration, tlx screens sets of model values the cfg binds to constants: under `-tlc` it suggests the declaration; in the default mode it applies a disjoint product of full groups over model values, opaque `String` scalarsets and sort-separated position-typed `Int` scalarsets, or a constant-hypergraph subgroup (`SubgroupSymCertificate`: coupled multi-sort and ring automorphisms), to safety-only runs when a connected Lean certificate is generated ([usage.md](usage.md) sections 6.2, 6.3; `-noautosymmetry` turns it off) |
 | `VIEW` | supported | VIEW with liveness reproduces TLC's algorithm; lasso counterexamples are only valid "modulo VIEW" (compat.md D-10; TLC's own are too) |
-| `ALIAS` | partial | as TLC normally; when evaluating ALIAS fails TLC prints an `_ALIASEvalError = "..."` field and tlx silently falls back to printing the original state |
+| `ALIAS` | partial | as TLC normally; an `ALIAS` name the spec does not define no longer prevents exploration, and the declared `ALIAS` still disables certified reductions that exclude `ALIAS`. Rendering skips an unresolved name, and a failed alias evaluation falls back only for that state (`-view`'s `VIEW` when requested, else the original state); TLC adds `_ALIASEvalError = "..."` for unresolved aliases and failing states (compat.md D-43) |
 | `POSTCONDITION(S)` | partial | a list, checked in order (the first false one is reported); a constant-level one is an error, as in TLC; in BFS evaluated after normal completion and after `Deadlock` (not after invariant, action or temporal violations, where TLC also evaluates it for use with `CounterExample`), and in `-simulate`/`-generate` also evaluated after non-initial violations and errors |
 | `CHECK_DEADLOCK TRUE/FALSE` | supported | |
 | `_POSSIBLE` | supported | as TLC: each predicate must hold in some state (state level) or step (action level) of the model, tracked after the CONSTRAINTs (ACTION_CONSTRAINTs); checked after the search before the POSTCONDITIONs; the counts are in the named register `"s:_possible"` of each worker |
@@ -246,7 +246,7 @@ of those writers keeps reading: a file it wrote is seen by the next read
 
 | Module / operator | tlx | Remarks |
 |---|---|---|
-| Toolbox: `_TETrace`, `_TEPosition` | n/a | only meaningful in Toolbox-generated trace exploration specs (an unbounded CHOOSE in ordinary TLC runs too); used in ALIAS TLC prints `_ALIASEvalError`, tlx silently prints the original state (section 2, ALIAS) |
+| Toolbox: `_TETrace`, `_TEPosition` | n/a | only meaningful in Toolbox-generated trace exploration specs (an unbounded CHOOSE in ordinary TLC runs too); used in ALIAS, where an unresolved name or failed evaluation makes TLC print `_ALIASEvalError` and tlx falls back to the original state (or `-view`'s `VIEW` when requested; section 2, ALIAS; compat.md D-43) |
 | `_TLCTrace`, `_JsonTrace`, `_TLCActionTrace`, `_TLAPlusCounterExample`, `_DotTrace`, `_TLCTESpec`, `_TLCTracePlain` (TE spec internal modules) | unsupported | only used with `-loadTrace` / TE specs; tlx does not provide them |
 | `_Possible` (the `_POSSIBLE` configuration) | partial | the module is provided and its operators are evaluated from the TLA+ source; the `_POSSIBLE` cfg keyword is implemented natively (section 2) |
 | `AnySet` (`ANY`), `TransitiveClosure` (`Warshall`), `Strings` (`STRING`) | supported / unsupported / supported | TLC has only Java classes, no `.tla`; `ANY` see the table above, `STRING` is a tlx builtin, `TransitiveClosure` is not used in the corpus |
@@ -441,7 +441,7 @@ Side effect: the corpus model `KnuthYao/SimKnuthYao` has `ChiSquare(..., "0.2")`
 ### 6.2 Output and diagnostic differences (minor)
 
 - In BFS, POSTCONDITION is evaluated on normal completion and after `Deadlock`, not after an invariant, action or temporal violation is found (TLC evaluates it there too, and `CounterExample` only makes sense there; in `-simulate`/`-generate`, tlx also evaluates POSTCONDITION after non-initial violations and errors).
-- When evaluating ALIAS fails, TLC prints an `_ALIASEvalError` field and tlx silently falls back to the original state.
+- When an ALIAS name is unresolved or evaluating the ALIAS fails for a state, TLC prints an `_ALIASEvalError` field on those states and tlx silently falls back to `-view`'s VIEW when requested, else the original state (compat.md D-43).
 - A function whose domain is `{1, ..., n}` is normalized to a tuple and `DOMAIN` prints as `1..n` (TLC prints `{1, 2}`); this affects trace text but not values.
 - Strings TLC creates on the Java side (the keys of `TLCGet("stats")`, ...) are interned in a different order, so sets print in a different order.
 - `ToString`/`Print`/`PrintT` expand lazy sets and functions as TLC's `toStringUnchecked` does, and an expansion that fails (`{x \in Seq(S) : P}`, `SUBSET FALSE`, `[Nat -> S]`, ...) is an error (`tlx_value::fmt::check_printable`); error messages and traces still print the lazy form (TLC's `toString` swallows these errors).

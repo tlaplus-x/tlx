@@ -1086,7 +1086,8 @@ End of statistics.
 
 The output imitates TLC: the mode line, `Starting...`, the initial-state statistics, progress lines
 `Progress(d) at ...`, errors starting with `Error:`, counterexamples as `State n: <action name location>`
-followed by the state (or the `ALIAS` value), the final statistics (generated / distinct / left on
+followed by the state (or the `ALIAS` value; an unresolved `ALIAS` name or failed alias evaluation
+falls back to `-view`'s `VIEW` when requested, else the state variables), the final statistics (generated / distinct / left on
 queue, search depth, average out-degree) and `Finished in ...`. Scripts that parse TLC's output
 line by line usually work unchanged. Differences:
 

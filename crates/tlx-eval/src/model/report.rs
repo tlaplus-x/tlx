@@ -25,8 +25,9 @@ pub(crate) fn fmt_state<N: std::fmt::Display, V: std::fmt::Display>(
 /// and `-difftrace` command-line options (docs/configuration.md).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StateRenderOpts {
-    /// `-view`: show a state through the `.cfg` `VIEW`, unless an `ALIAS`
-    /// is configured (TLC evaluates the ALIAS first).
+    /// `-view`: show a state through the `.cfg` `VIEW`, unless a trace's
+    /// successfully rendered `ALIAS` takes precedence (TLC evaluates the
+    /// ALIAS first).
     pub use_view: bool,
     /// `-difftrace`: show only the fields of a state whose value differs
     /// from the preceding state's; a state without a predecessor (State 1,
@@ -456,10 +457,13 @@ impl InterpModel {
 
     /// The fields of the ALIAS state of `s` (`next`: the state after it,
     /// whose values fill primed variables; the state itself when there is
-    /// none): None without ALIAS or if it cannot be evaluated (then the
-    /// state is shown as usual).
+    /// none): None without ALIAS, with an unresolved ALIAS name, or if the
+    /// ALIAS cannot be evaluated (then the state is shown as usual).
     fn alias_fields(&self, s: &[Value], next: Option<&[Value]>, level: u32) -> Option<Vec<(String, Value)>> {
-        let alias = self.alias.as_ref()?;
+        let alias = match self.alias.as_ref()? {
+            AliasTarget::Resolved(alias) => alias,
+            AliasTarget::Unresolved => return None,
+        };
         // In the last state, primed variables are read from the state itself.
         let t: Vec<Option<Value>> = next.unwrap_or(s).iter().cloned().map(Some).collect();
         let cx = Ctx::action(s, &t, level);

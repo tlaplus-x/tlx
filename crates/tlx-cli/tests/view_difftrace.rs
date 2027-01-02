@@ -6,19 +6,27 @@ use std::time::Duration;
 
 use tlx_testkit::cli::TIERS;
 
-/// Run the fixture `spec` with `args` in `tier` and `workers`, returning
-/// the run's output and exit code.
-macro_rules! run_case {
-    ($spec:literal, $args:expr, $tier:expr, $workers:expr) => {{
-        let (_, tier_args, tier_env) = $tier;
+/// Run the fixture `spec` with `mode` and `args` in `tier_env`/
+/// `tier_args` and `workers`, returning the run's output and exit code.
+macro_rules! run_fixture {
+    ($spec:literal, $mode:expr, $args:expr, $tier_args:expr, $tier_env:expr, $workers:expr) => {{
         let dir = tlx_testkit::TempDir::new(concat!("view-difftrace-", $spec));
         std::fs::write(dir.join(concat!($spec, ".tla")), include_str!(concat!("fixtures/view-difftrace/", $spec, ".tla"))).unwrap();
         std::fs::write(dir.join(concat!($spec, ".cfg")), include_str!(concat!("fixtures/view-difftrace/", $spec, ".cfg"))).unwrap();
         let mut cmd = tlx_testkit::tlx_default!();
-        cmd.args(["check", concat!($spec, ".tla"), "-tlc", "-workers", $workers]).args(tier_args).args($args).dir(&dir);
-        cmd.envs([("TLX_PARANOID", "1")]);
-        cmd.envs(tier_env.iter().copied());
+        cmd.args(["check", concat!($spec, ".tla"), "-workers", $workers]).args($mode).args($tier_args).args($args).dir(&dir);
+        cmd.envs($tier_env.iter().map(|(k, v)| (*k, *v)));
         cmd.timeout(Duration::from_secs(60)).run()
+    }};
+}
+
+/// Run the fixture `spec` with `args` in `tier` and `workers` under `-tlc`
+/// and `TLX_PARANOID=1`, returning the run's output and exit code.
+macro_rules! run_case {
+    ($spec:literal, $args:expr, $tier:expr, $workers:expr) => {{
+        let (_, tier_args, tier_env) = $tier;
+        let envs: Vec<(&str, &str)> = std::iter::once(("TLX_PARANOID", "1")).chain(tier_env.iter().copied()).collect();
+        run_fixture!($spec, &["-tlc"], $args, tier_args, envs, $workers)
     }};
 }
 
@@ -132,6 +140,149 @@ fn alias_takes_precedence_over_view() {
     check_states!("ViewAlias", &["-view"], &["/\\ ax = 0\n/\\ k = 5", "/\\ ax = 1\n/\\ k = 5", "/\\ ax = 2\n/\\ k = 5"]);
     // (-difftrace omits the ALIAS field that does not change, after State 1.)
     check_states!("ViewAlias", &["-view", "-difftrace"], &["/\\ ax = 0\n/\\ k = 5", "/\\ ax = 1", "/\\ ax = 2"]);
+}
+
+/// Resolve an absent ALIAS name at model construction, before any backend
+/// execution, in both compatibility modes and every supported backend.
+#[test]
+fn unresolved_alias_preserves_results_across_modes_and_backends() {
+    const BACKENDS: [(&str, &[&str], &[(&str, &str)]); 8] = [
+        ("interp", &["-interp"], &[]),
+        ("compile-prerun", &["-compile"], &[]),
+        ("compile-norun", &["-compile"], &[("TLX_PRERUN_REUSE", "0")]),
+        ("compile-closure", &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1")]),
+        ("compile-jit", &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_JIT", "only"), ("TLX_JIT_VERIFY", "1")]),
+        ("compile-c", &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]),
+        ("paranoid-prerun", &["-compile"], &[("TLX_PARANOID", "1")]),
+        ("paranoid-exec", &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_PARANOID", "1")]),
+    ];
+    let modes: [(&str, &[&str]); 2] = [("tlc", &["-tlc"]), ("default", &[])];
+    for (mode_name, mode_args) in modes {
+        for (backend, tier_args, tier_env) in BACKENDS {
+            let ok = run_fixture!("AliasMissing", mode_args, &[] as &[&str], tier_args, tier_env, "1");
+            assert_eq!(ok.code, 0, "{mode_name} {backend}: {}", ok.text());
+            assert!(ok.text().contains("2 states generated, 1 distinct states found"), "{mode_name} {backend}: {}", ok.text());
+            let bad = run_fixture!("AliasMissingBad", mode_args, &[] as &[&str], tier_args, tier_env, "1");
+            assert_eq!(bad.code, 12, "{mode_name} {backend}: {}", bad.text());
+            assert!(bad.text().contains("Invariant Bad is violated by the initial state:\nx = 0"), "{mode_name} {backend}: {}", bad.text());
+        }
+    }
+}
+
+/// An unsupported alias expression or a renamed missing alias falls back to
+/// the original state; a valid alias keeps its existing rendered fields.
+macro_rules! check_alias_fallback {
+    ($spec:literal, $want:expr) => {{
+        for (mode_name, mode_args) in [("tlc", &["-tlc"][..]), ("default", &[][..])] {
+            for (name, tier_args, tier_env) in TIERS.iter().copied() {
+                let out = run_fixture!($spec, mode_args, &[] as &[&str], tier_args, tier_env, "1");
+                assert_eq!(out.code, 12, "{} {mode_name} {name}: {}", $spec, out.text());
+                let witness = format!("Invariant Bad is violated by the initial state:\n{}\n", $want);
+                assert!(out.text().contains(&witness), "{} {mode_name} {name}:\n{}", $spec, out.text());
+            }
+        }
+    }};
+}
+
+#[test]
+fn unresolved_and_failed_alias_fall_back_while_valid_alias_renders() {
+    check_alias_fallback!("AliasMissingRenamed", "x = 0");
+    check_alias_fallback!("AliasFailing", "x = 0");
+    check_alias_fallback!("AliasParameterized", "x = 0");
+    check_alias_fallback!("AliasValid", "/\\ y = 0");
+}
+
+#[test]
+fn partial_alias_evaluation_failure_falls_back_only_that_state() {
+    for (mode_name, mode_args) in [("tlc", &["-tlc"][..]), ("default", &[][..])] {
+        for (name, tier_args, tier_env) in TIERS.iter().copied() {
+            let out = run_fixture!("AliasFailingState", mode_args, &[] as &[&str], tier_args, tier_env, "1");
+            assert_eq!(out.code, 12, "{mode_name} {name}: {}", out.text());
+            assert_eq!(
+                state_bodies(&out.text()),
+                ["/\\ display = 0", "/\\ x = 1\n/\\ y = 5", "/\\ display = 2", "/\\ display = 3"],
+                "{mode_name} {name}:\n{}",
+                out.text()
+            );
+        }
+    }
+}
+
+#[test]
+fn unresolved_alias_falls_back_to_view_and_difftrace() {
+    check_states!("AliasMissingView", &["-view"], &["5", "6", "7", "8"]);
+    check_states!("AliasMissingView", &["-view", "-difftrace"], &["5", "6", "7", "8"]);
+    check_states!("AliasMissingView", &["-difftrace"], &["/\\ x = 0\n/\\ y = 5", "/\\ x = 1", "/\\ x = 2", "/\\ x = 3"]);
+}
+
+#[test]
+fn unresolved_alias_keeps_dumps_independent_of_the_alias() {
+    for (name, tier_args, tier_env) in TIERS.iter().copied() {
+        let dir = tlx_testkit::TempDir::new("view-difftrace-alias-dump");
+        std::fs::write(dir.join("AliasMissingView.tla"), include_str!("fixtures/view-difftrace/AliasMissingView.tla")).unwrap();
+        std::fs::write(dir.join("AliasMissingView.cfg"), include_str!("fixtures/view-difftrace/AliasMissingView.cfg")).unwrap();
+        let mut cmd = tlx_testkit::tlx_default!();
+        cmd.args(["check", "AliasMissingView.tla", "-tlc", "-workers", "1"]).args(tier_args).args(["-dump", "dot", "g.dot"]).dir(&dir);
+        cmd.envs(tier_env.iter().copied()).timeout(Duration::from_secs(60));
+        let out = cmd.run();
+        assert_eq!(out.code, 12, "{name}: {}", out.text());
+        let dot = std::fs::read_to_string(dir.join("g.dot")).expect("the dot file");
+        let labels: Vec<String> = dot_nodes(&dot).into_iter().map(|(label, _)| label).collect();
+        assert_eq!(
+            labels,
+            ["/\\ x = 0\n/\\ y = 5", "/\\ x = 1\n/\\ y = 5", "/\\ x = 2\n/\\ y = 5", "/\\ x = 3\n/\\ y = 5"],
+            "{name}: {dot}"
+        );
+    }
+}
+
+#[test]
+fn undefined_invariant_with_unresolved_alias_stays_151() {
+    for (name, tier_args, tier_env) in TIERS.iter().copied() {
+        let out = run_case!("AliasMissingUndefinedInv", &[] as &[&str], (name, tier_args, tier_env), "1");
+        assert_eq!(out.code, 151, "{name}: {}", out.text());
+        assert!(out.text().contains("The invariant Missing specified in the configuration file"), "{name}: {}", out.text());
+    }
+}
+
+#[test]
+fn other_missing_configuration_names_and_malformed_cfg_stay_strict() {
+    let tla = include_str!("fixtures/view-difftrace/AliasMissing.tla");
+    let cases = [
+        (
+            "constraint",
+            "INIT Init\nNEXT Next\nCONSTRAINT Missing\nALIAS Viz\n",
+            151,
+            "The constraint Missing specified in the configuration file",
+        ),
+        (
+            "view",
+            "INIT Init\nNEXT Next\nVIEW Missing\nALIAS Viz\n",
+            151,
+            "The configuration refers to `Missing`, which is not defined by the spec",
+        ),
+        (
+            "property",
+            "INIT Init\nNEXT Next\nPROPERTY Missing\nALIAS Viz\n",
+            151,
+            "The property Missing specified in the configuration file",
+        ),
+        ("behavior", "INIT Missing\nNEXT Next\nALIAS Viz\n", 151, "The initial predicate Missing specified in the configuration file"),
+        ("malformed", "INIT Init\nNEXT Next\nALIAS\n", 150, "Parsing the configuration failed."),
+    ];
+    for (case, cfg, code, needle) in cases {
+        let dir = tlx_testkit::TempDir::with_spec(&format!("view-difftrace-{case}"), tla, cfg);
+        for mode in [&["-tlc"][..], &[][..]] {
+            let out = tlx_testkit::tlx_default!()
+                .args(["check", "AliasMissing.tla", "-workers", "1"])
+                .args(mode)
+                .dir(&dir)
+                .timeout(Duration::from_secs(60))
+                .run();
+            assert_eq!(out.code, code, "{case} {mode:?}: {}", out.text());
+            assert!(out.text().contains(needle), "{case} {mode:?}: {}", out.text());
+        }
+    }
 }
 
 #[test]

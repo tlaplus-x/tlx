@@ -53,6 +53,7 @@ fn content_observations_and_conflicting_bindings_refuse_projection() {
         (SPEC.replace("log' = Append(log, tx)", "log' = Append(log, tx) /\\ log' = Append(log, 0)"), CFG.to_owned(), 0),
         (SPEC.replace("log' = Append(log, tx)", "log' = Append(log, tx) /\\ UNCHANGED log"), format!("{CFG}CHECK_DEADLOCK FALSE\n"), 0),
         (SPEC.to_owned(), format!("{CFG}ALIAS Observed\n"), 0),
+        (SPEC.to_owned(), format!("{CFG}ALIAS MissingAlias\n"), 0),
         (SPEC.to_owned(), format!("{CFG}VIEW CustomView\n"), 0),
         (SPEC.to_owned(), format!("{CFG}PROPERTY Temporal\n"), 0),
     ] {
