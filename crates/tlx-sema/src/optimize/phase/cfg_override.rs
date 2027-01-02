@@ -54,11 +54,12 @@ type OverrideOrigin = (Option<String>, String);
 /// module-scoped `F <- [M] G` and `F = [M] val` replace `F` in every context of
 /// module `M` together with its entry definitions (`I!F`).
 ///
-/// Every value is a *terminal* replacement: chains are followed the way
-/// `Interp::redirect_def` follows them, cycles are rejected, and the terminal
-/// definition's arity must equal the replaced definition's, so a call of the
-/// replaced operator can be spliced without changing arity. Returns `None` for
-/// any binding the certified path refuses: unresolved modules/symbols,
+/// Every entry is strictly *single-hop*, matching TLC / `bind_cfg`: any target
+/// that itself carries a definition, value, or builtin override would be
+/// detached onto a fresh original-body clone at runtime, so `cfg_def_redirects`
+/// declines (`None`) whenever a definition or constant substitution targets an
+/// overridden definition or a top-level `.cfg` section carries a module-scoped
+/// override. Also returns `None` for unresolved modules/symbols,
 /// parameterized-instance overrides, arity mismatches, conflicting/ambiguous
 /// bindings, redirect cycles, or impure/recursive replacement bodies.
 pub(crate) struct CfgRedirects {
@@ -77,23 +78,28 @@ pub(crate) struct CfgRedirects {
 }
 
 impl CfgRedirects {
-    /// The configured literal a zero-arity use of `id` evaluates to, preferring
-    /// the definition itself over the terminal of a `<-` redirect the way
-    /// `Interp::call_def` (`tlx-eval/src/eval.rs`) looks it up, together with
-    /// the definition that carries the binding.
+    /// The configured literal a zero-arity use of `id` evaluates to, together
+    /// with the definition that carries the binding. Because `cfg_def_redirects`
+    /// declines whenever a redirect target is itself overridden, this lookup is
+    /// strictly single-hop.
     pub(super) fn value_of(&self, id: DefId) -> Option<(DefId, &Arc<CfgValue>)> {
-        if let Some(v) = self.values.get(&id) {
-            return Some((id, v));
-        }
-        let target = *self.defs.get(&id)?;
-        self.values.get(&target).map(|v| (target, v))
+        self.values.get(&id).map(|v| (id, v))
+    }
+
+    /// Whether `target` carries a definition, value, or builtin override in this
+    /// table (meaning `bind_cfg` would detach a substitution targeting it onto
+    /// an un-overridden original-body clone).
+    fn target_overridden(&self, program: &Program, target: DefId) -> bool {
+        self.defs.contains_key(&target)
+            || self.values.contains_key(&target)
+            || program.defs[target.idx()].builtin.is_some_and(|b| self.builtins.contains_key(&b))
     }
 
     /// Whether a call of `id` runs a configured replacement instead of the
     /// definition's own body, so a syntactic rewrite of that body (`CHOOSE` or
     /// sum folds, opaque recursive walks) must not intercept it.
     pub(super) fn replaces_body(&self, id: DefId) -> bool {
-        self.defs.contains_key(&id) || self.value_of(id).is_some()
+        self.defs.contains_key(&id) || self.values.contains_key(&id)
     }
 }
 
@@ -192,19 +198,23 @@ pub(crate) fn cfg_def_redirects(program: &Program, cfg: &Config) -> Option<CfgRe
     let mut origins: HashMap<DefId, OverrideOrigin> = HashMap::new();
     collect_subst_redirects(program, cfg, &mut raw, &mut builtin_raw, &mut origins)?;
     collect_value_redirects(program, cfg, &raw, &mut values, &mut origins)?;
+
+    let target_overridden = |target: DefId| {
+        raw.contains_key(&target)
+            || values.contains_key(&target)
+            || program.defs[target.idx()].builtin.is_some_and(|b| builtin_raw.contains_key(&b))
+    };
+
+    // Single-hop invariant (matching TLC / `bind_cfg`): decline whenever any
+    // definition redirect targets a definition that is itself overridden (so
+    // `bind_cfg` would detach it onto a fresh un-overridden original-body clone).
     let mut out: HashMap<DefId, DefId> = HashMap::with_capacity(raw.len());
-    for &lhs in raw.keys() {
-        let mut cur = lhs;
-        let mut seen = vec![lhs];
-        while let Some(&next) = raw.get(&cur) {
-            if seen.contains(&next) {
-                return None;
-            }
-            seen.push(next);
-            cur = next;
+    for (&lhs, &target) in &raw {
+        if target_overridden(target) {
+            return None;
         }
-        let terminal = &program.defs[cur.idx()];
-        if program.def_inst_arity(cur) != 0 || program.def_total_arity(cur) != program.def_total_arity(lhs) {
+        let terminal = &program.defs[target.idx()];
+        if program.def_inst_arity(target) != 0 || program.def_total_arity(target) != program.def_total_arity(lhs) {
             return None;
         }
         if let Some(op) = terminal.builtin {
@@ -212,8 +222,43 @@ pub(crate) fn cfg_def_redirects(program: &Program, cfg: &Config) -> Option<CfgRe
                 return None;
             }
         }
-        out.insert(lhs, cur);
+        out.insert(lhs, target);
     }
+
+    // Same single-hop check for 0-ary and parameterized CONSTANT substitutions
+    // (`CONSTANT C <- G` / `CONSTANT F(_) <- G`): if `G` carries any override,
+    // `bind_cfg` detaches `C`/`F` onto `G`'s un-overridden original body, which
+    // certified normalization over `&Program` cannot represent as `G`.
+    for (lhs_name, rhs_name) in cfg.effective_plain_substs() {
+        let Some(RootSymbol::Const(c)) = program.lookup_resolved_root(lhs_name) else { continue };
+        match program.lookup_resolved_root(rhs_name) {
+            Some(RootSymbol::Def(target)) if target_overridden(target) => return None,
+            Some(RootSymbol::Const(_)) => {
+                if let Some((_, terminal)) = resolve_const_subst_chain(program, cfg, c) {
+                    match terminal {
+                        ConstSubstTarget::Def(target) if target_overridden(target) => return None,
+                        ConstSubstTarget::PureBuiltin(op, _) if builtin_raw.contains_key(&op) => return None,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Top-level `.cfg` sections evaluate their original body directly when
+    // carrying only a module-scoped override (`Interp::section_def`). Decline
+    // reductions so certified normalization never splices the `[M]` override
+    // into a top-level section.
+    for sec_name in cfg.section_names() {
+        let effective = cfg.last_constant_subst(sec_name).unwrap_or(sec_name);
+        if let Some(RootSymbol::Def(sec_def)) = program.lookup_resolved_root(effective) {
+            if origins.get(&sec_def).is_some_and(|(m, _)| m.is_some()) {
+                return None;
+            }
+        }
+    }
+
     let resolved = CfgRedirects { defs: out, builtins: builtin_raw, values, origins };
     let mut budget = MAX_REDIRECT_WORK;
     if !resolved.defs.values().all(|&target| super::sym_totality::def_is_pure(program, cfg, &resolved, target, &mut budget)) {
@@ -387,15 +432,17 @@ impl<'a> CfgOverrideResolver<'a> {
     }
 
     /// Resolve a parameterized `CONSTANT F(_, ...) <- Def` application and check
-    /// arity agreement with the replacement definition.
+    /// arity agreement with the replacement definition, failing closed when the
+    /// cfg has uncertifiable overrides or the target is itself overridden.
     pub(in crate::optimize::phase) fn resolve_param_const_override(&self, c: ConstId) -> Option<(String, DefId)> {
+        let redirect = self.redirect.as_ref()?;
         let info = &self.program.consts[c.idx()];
         let name = info.name.to_string();
         let target_name = self.cfg?.last_constant_subst(&name)?;
         let ConstSubstTarget::Def(target) = resolve_override_name(self.program, target_name)? else {
             return None;
         };
-        if self.program.defs[target.idx()].params.len() != info.arity {
+        if redirect.target_overridden(self.program, target) || self.program.defs[target.idx()].params.len() != info.arity {
             return None;
         }
         Some((name, target))
@@ -407,7 +454,13 @@ impl<'a> CfgOverrideResolver<'a> {
     }
 
     pub(in crate::optimize::phase) fn const_subst_target(&self, c: ConstId) -> Option<ConstSubstTarget> {
-        resolve_const_subst_target(self.program, self.cfg?, c)
+        let redirect = self.redirect.as_ref()?;
+        let target = resolve_const_subst_target(self.program, self.cfg?, c)?;
+        match target {
+            ConstSubstTarget::Def(d) if redirect.target_overridden(self.program, d) => None,
+            ConstSubstTarget::PureBuiltin(op, _) if redirect.builtins.contains_key(&op) => None,
+            _ => Some(target),
+        }
     }
 
     pub(in crate::optimize::phase) fn push_const(&mut self, c: ConstId) -> bool {
@@ -513,11 +566,15 @@ impl<'a> CfgOverrideResolver<'a> {
         args: &[Expr],
         apply_fresh_def: impl FnOnce(DefId, &[Expr]) -> Option<Expr>,
     ) -> Option<String> {
+        let redirect = cfg_def_redirects(program, cfg)?;
         if let Some(repr) = Self::expand_declared_value_override(program, cfg, module, name, args) {
             return Some(repr);
         }
         let target = cfg.last_subst_in(module, name)?;
         let ConstSubstTarget::Def(target) = resolve_override_name(program, target)? else { return None };
+        if redirect.target_overridden(program, target) {
+            return None;
+        }
         if let Some(m) = module {
             let ds = program.lookup_resolved_in_module(m, name)?;
             let target_arity = program.def_total_arity(target);

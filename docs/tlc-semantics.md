@@ -738,13 +738,20 @@ The CONSTANT section has three tables: root-module values `name = v`, module-qua
    "We do not allow this kind of replacement for constant decls"): the **body** of every same-named
    definition in M becomes v. If M is not in the spec or has no such name, it is silently ignored.
    `getOpDefs()` includes the EXTENDS closure and not INSTANCE definitions.
-4. **Replacements `name <- op` are validated** (`:604-768`): the left side must be a root constant
-   or definition; the right side must already be in `defns` (a bound constant or root definition),
-   else 2224 `TLC_CONFIG_WRONG_SUBSTITUTION`; a right side that is also the left side of another
-   replacement is `TLC_CONFIG_RHS_ID_APPEARED_AFTER_LHS_ID`; an unapplied left side is 2226
+4. **Replacements `name <- op` are validated** (`:492-497, 604-768`): `defns` starts populated with
+   TLC's predefined values `TRUE`, `FALSE` and `BOOLEAN` (`:492-497`). The left side must be a root
+   constant or operator definition (or, module-scoped, an operator definition of module `M`); the
+   right side must already be in `defns` (an operator definition, an assigned root constant or
+   value-assigned root definition, or one of `TRUE`/`FALSE`/`BOOLEAN`), else 2224
+   `TLC_CONFIG_WRONG_SUBSTITUTION`; a right side that is also the left side of another replacement
+   is `TLC_CONFIG_RHS_ID_APPEARED_AFTER_LHS_ID`; an unapplied left side is 2226
    `TLC_CONFIG_ID_DOES_NOT_APPEAR_IN_SPEC`; `name <- [M] op` with M missing is `TLC_NO_MODULES`,
-   `name` missing in M is 2226, an arity mismatch is
-   `TLC_CONFIG_WRONG_SUBSTITUTION_NUMBER_OF_ARGS`. All exit with 151.
+   `name` missing in M is 2226. Arity agreement (`TLC_CONFIG_WRONG_SUBSTITUTION_NUMBER_OF_ARGS`,
+   2225) is checked only when the resolved right side is an operator definition (`OpDefNode`,
+   `:657-661, 739-742`), not when it is a bound value; replacing an operator of any arity with a
+   fixed value yields that value without evaluating its arguments. Plain replacements run before
+   module-scoped ones, so `name <- [M] op` observes the effective plain binding of `op`. All config
+   validation errors exit with 151.
 5. **Order** (`TI/ModelConfig.java:422-449`): the value and replacement tables are insertion
    ordered, `[M]` entries are kept apart, and `processConfig` handles values before replacements.
 6. **Which uses an override reaches.** `name = v` and `name <- op` set the tool object of the
@@ -769,19 +776,32 @@ The CONSTANT section has three tables: root-module values `name = v`, module-qua
    own and `bind_entries` (`tlx-eval/src/interp/cfg.rs`) makes the ones whose node is not
    overridden aliases; tests `tests/specs/OvrInst*`, `OvrEntry*` (compat.md D-23).
 
-tlx: `Program::check_cfg_constants` and `Program::check_cfg_substitutions`
-(`tlx-sema/src/resolve/mod.rs`) implement 1, 2 and 4 (left side, declared `CONSTANT` and
-operator definition arity as of `v0.1.1`, right side also replaced, unknown module:
-2223/2224/2225/2226/2245, exit 151); `bind_value` (`tlx-eval/src/interp/cfg.rs`) binds values.
-Repeated unqualified `CONSTANT` directives resolve with last-directive-wins precedence (`<-`
-after `=`) via `Config::last_constant_subst` and `Config::last_constant_value`
-(`tlx-front/src/cfg/mod.rs`). `Program::check_cfg_defs` (`tlx-sema/src/resolve/mod.rs`) checks
-that INVARIANT/INIT/NEXT/SPECIFICATION/PROPERTY/CONSTRAINT/ACTION_CONSTRAINT name 0-ary operator
-definitions after `last_constant_subst` resolution (2228/2230/2233, undefined: 2229,
-SPECIFICATION together with INIT/NEXT: 2227); `load_model` (`tlx-cli/src/load.rs`) runs these
-checks together with missing INIT/NEXT (2231/2232) and `Program::check_cfg_levels` in TLC's
-order. With INIT but no NEXT (`model.no_next` in `tlx-cli/src/check.rs`), TLC computes the
-initial states first and reports 2115 / exit 75 if there are any.
+tlx: `Program::check_cfg_constants`, `Program::check_cfg_substitutions` and `Program::cfg_rhs`
+(`tlx-sema/src/resolve/cfg_check.rs`) implement 1, 2 and 4 over the effective per-scope directives
+from `Config::effective_plain_substs` and `Config::effective_mod_substs` (last directive per key
+wins, matching `ModelConfig.overrides` / `modOverrides`: left side, operator-definition arity
+checks via `CfgRhs::Def`, arity-independent value targets via `CfgRhs::Const`, `CfgRhs::DefValue`
+and `CfgRhs::Predefined` for `TRUE`/`FALSE`/`BOOLEAN`, right side also replaced, unknown module:
+2223/2224/2225/2226/2245, exit 151); `bind_cfg` (`tlx-eval/src/interp/cfg.rs`) consumes `cfg_rhs`
+and those same effective per-scope tables to bind plain values, then plain substitutions, then
+module-scoped values and substitutions (preserving plain node precedence over scoped body bindings
+and single-hop non-transitive targets via un-overridden original-body clones), then D-23 instance
+entries. Top-level `.cfg` section references (`INVARIANT`, `INIT`, `NEXT`, `SPECIFICATION`,
+`PROPERTY`, `CONSTRAINT`, `ACTION_CONSTRAINT`, `VIEW`, `SYMMETRY`, `ALIAS`, `POSTCONDITION`,
+`_POSSIBLE`) resolve through `Interp::section_def` so module-scoped `[M]` body overrides do not
+intercept direct section-body evaluation while nested calls inside expressions still see them.
+Repeated unqualified `CONSTANT` directives resolve with last-directive-wins precedence (`<-` after
+`=`) via `Config::effective_constant`, `Config::last_constant_subst`, `Config::last_constant_value`
+and `Config::is_true_const` (`tlx-front/src/cfg/mod.rs`). `Program::check_cfg_defs`
+(`tlx-sema/src/resolve/cfg_check.rs`) uses `cfg_rhs` to check that
+INVARIANT/INIT/NEXT/SPECIFICATION/PROPERTY/CONSTRAINT/ACTION_CONSTRAINT name 0-ary operator
+definitions (or `TRUE` for invariant/property/constraint sections) after `last_constant_subst`
+resolution (2228/2230/2233, undefined: 2229, SPECIFICATION together with INIT/NEXT: 2227);
+`load_model` (`tlx-cli/src/load.rs`) runs these checks together with missing INIT/NEXT (2231/2232,
+ignoring `Config::is_true_const` entries that TLC drops before checking for remaining checks) and
+`Program::check_cfg_levels` in TLC's order. With INIT but no NEXT (`model.no_next` in
+`tlx-cli/src/check.rs`), TLC computes the initial states first and reports 2115 / exit 75 if there
+are any.
 
 ---
 
@@ -801,4 +821,4 @@ initial states first and reports 2115 / exit 75 if there are any.
 | Standard modules (§7) | `tlx-sema/src/builtins.rs`, `tlx-eval/src/builtins.rs`, `natives.rs`, `bags.rs`, `natives/json.rs` |
 | Random streams (§7) | `tlx-eval/src/random.rs` (`JavaRandom`) |
 | Lazy evaluation (§8, item 11) | `Ctx::keep_lazy` in `tlx-eval/src/eval/context.rs`, `force_kept` in `tlx-eval/src/apply.rs`; `tlx-eval/src/lazy/` |
-| cfg binding (§9) | `tlx-front/src/cfg/mod.rs`, `tlx-sema/src/resolve/mod.rs`, `tlx-eval/src/interp/cfg.rs`, `load_model` in `tlx-cli/src/load.rs`, `no_next` in `tlx-cli/src/check.rs` |
+| cfg binding (§9) | `tlx-front/src/cfg/mod.rs`, `tlx-sema/src/resolve/cfg_check.rs`, `tlx-eval/src/interp/cfg.rs`, `load_model` in `tlx-cli/src/load.rs`, `no_next` in `tlx-cli/src/check.rs` |

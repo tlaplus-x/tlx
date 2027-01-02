@@ -161,6 +161,9 @@ impl<'a> Analyzer<'a> {
 
     /// `f(args)` applied as a value.
     fn apply_value(&mut self, op: &OpRef, args: &[Expr], env: &Env) -> VShape {
+        if let Some(v) = self.base.ip.fixed_op_value(*op) {
+            return shape_of_value(v);
+        }
         match op {
             OpRef::Def(orig_d) => {
                 if self.base.ip.has_def_value(*orig_d) {
@@ -217,6 +220,9 @@ impl<'a> Analyzer<'a> {
 
     /// Apply an operator reference to already-evaluated argument shapes.
     fn apply_op_shape(&mut self, r: OpRef, args: &[Shape], env: &Env) -> VShape {
+        if let Some(v) = self.base.ip.fixed_op_value(r) {
+            return shape_of_value(v);
+        }
         match r {
             OpRef::Def(orig_d) => {
                 if self.base.ip.has_def_value(orig_d) {

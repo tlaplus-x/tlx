@@ -167,9 +167,18 @@ Next == UNCHANGED x
     let cfg = parse_cfg("CONSTANT C <- G\n").unwrap();
     assert_eq!(prog.check_cfg_substitutions(&cfg), Some(CfgSubstError::WrongNumberOfArgs { lhs: "C".into(), rhs: "G".into() }));
 
-    // 2-ary constant replaced by 0-ary valued constant -> WrongNumberOfArgs.
+    // 2-ary constant replaced by 0-ary operator definition -> WrongNumberOfArgs.
+    let cfg = parse_cfg("CONSTANT F <- H\n").unwrap();
+    assert_eq!(prog.check_cfg_substitutions(&cfg), Some(CfgSubstError::WrongNumberOfArgs { lhs: "F".into(), rhs: "H".into() }));
+
+    // 2-ary constant replaced by valued constant or predefined boolean value -> valid
+    // (TLC checks arity only for operator-definition targets).
     let cfg = parse_cfg("CONSTANT D = 1\nCONSTANT F <- D\n").unwrap();
-    assert_eq!(prog.check_cfg_substitutions(&cfg), Some(CfgSubstError::WrongNumberOfArgs { lhs: "F".into(), rhs: "D".into() }));
+    assert_eq!(prog.check_cfg_substitutions(&cfg), None);
+    for rhs in ["TRUE", "FALSE", "BOOLEAN"] {
+        let cfg = parse_cfg(&format!("CONSTANT F <- {rhs}\n")).unwrap();
+        assert_eq!(prog.check_cfg_substitutions(&cfg), None, "F <- {rhs}");
+    }
 
     // 0-ary constant replaced by 0-ary def or 0-ary valued constant -> valid.
     let cfg = parse_cfg("CONSTANT D = 1\nCONSTANT C <- D\n").unwrap();
@@ -1001,5 +1010,98 @@ Inv == x \in Node
         )
         .is_none(),
         "parameterized-instance module-scoped override must fail closed"
+    );
+}
+
+#[test]
+fn single_hop_detached_targets_and_scoped_sections_decline_certified_reductions() {
+    // 1. Definition substitution targeting a module-scoped overridden def (`Safe`, `Guard`).
+    let safe_tla = r#"---- MODULE Safe ----
+EXTENDS Naturals
+VARIABLES pc, history
+F(a) == TRUE
+G(a) == history = a
+H(a) == TRUE
+Init == pc = 0 /\ history = 0
+Next == (UNCHANGED pc /\ history' = 1) \/ (F(1) /\ pc' = 1 /\ UNCHANGED history)
+Inv == pc = 0
+====
+"#;
+    let safe_prog = load_spec(&[("Safe.tla", safe_tla)], "Safe.tla");
+    let safe_cfg = parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT F <- G\nCONSTANT G <- [Safe] H\n").unwrap();
+    assert!(
+        !cfg_constants_supported_with_value_defs(&safe_prog, &safe_cfg),
+        "single-hop detached def target `F <- G; G <- [Safe] H` must fail closed"
+    );
+    let (init, next, inv) = (root_call(&safe_prog, "Init"), root_call(&safe_prog, "Next"), root_call(&safe_prog, "Inv"));
+    assert!(
+        phase_projection_with_spec(&safe_prog, &safe_cfg, &init, &next, CheckSpec::invariants_only(&[inv])).is_none(),
+        "projection must decline when F <- G target G is module-scoped overridden"
+    );
+
+    // 2. Parameterized CONSTANT substitution targeting a module-scoped overridden def (`OpConst`).
+    let op_const_tla = r#"---- MODULE OpConst ----
+EXTENDS Naturals
+VARIABLES pc, history
+CONSTANT F(_)
+G(a) == history = a
+H(a) == TRUE
+Init == pc = 0 /\ history = 0
+Next == (UNCHANGED pc /\ history' = 1) \/ (F(1) /\ pc' = 1 /\ UNCHANGED history)
+Inv == pc = 0
+====
+"#;
+    let op_prog = load_spec(&[("OpConst.tla", op_const_tla)], "OpConst.tla");
+    let op_cfg = parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT F <- G\nCONSTANT G <- [OpConst] H\n").unwrap();
+    assert!(
+        !cfg_constants_supported_with_value_defs(&op_prog, &op_cfg),
+        "single-hop detached operator constant target `CONSTANT F(_); F <- G; G <- [OpConst] H` must fail closed"
+    );
+    let (init, next, inv) = (root_call(&op_prog, "Init"), root_call(&op_prog, "Next"), root_call(&op_prog, "Inv"));
+    assert!(
+        phase_projection_with_spec(&op_prog, &op_cfg, &init, &next, CheckSpec::invariants_only(&[inv])).is_none(),
+        "projection must decline when operator constant target G is module-scoped overridden"
+    );
+
+    // 3. Top-level `.cfg` section carrying a module-scoped override (`INVARIANT Inv; Inv <- [ScopedSec] Always`).
+    let sec_tla = r#"---- MODULE ScopedSec ----
+EXTENDS Naturals
+VARIABLES pc, history
+Always == TRUE
+Init == pc = 0 /\ history = 0
+Next == (UNCHANGED pc /\ history' = 1) \/ (pc' = 1 /\ UNCHANGED history)
+Inv == history = 0
+====
+"#;
+    let sec_prog = load_spec(&[("ScopedSec.tla", sec_tla)], "ScopedSec.tla");
+    let sec_cfg = parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT Inv <- [ScopedSec] Always\n").unwrap();
+    assert!(
+        !cfg_constants_supported_with_value_defs(&sec_prog, &sec_cfg),
+        "top-level section carrying a module-scoped override must fail closed"
+    );
+    let (init, next, inv) = (root_call(&sec_prog, "Init"), root_call(&sec_prog, "Next"), root_call(&sec_prog, "Inv"));
+    assert!(
+        phase_projection_with_spec(&sec_prog, &sec_cfg, &init, &next, CheckSpec::invariants_only(&[inv])).is_none(),
+        "projection must decline when INVARIANT Inv carries a module-scoped override"
+    );
+
+    // 4. Substitution targeting a module-scoped overridden builtin (`Size <- Len; Len <- [Sequences] Limit`).
+    let size_tla = r#"---- MODULE SizeCheck ----
+EXTENDS Sequences
+VARIABLE x
+CONSTANT Limit
+Size(a) == 0
+Init == x = 0
+Next == x' = Size(<<1>>)
+Inv == x = 0
+====
+"#;
+    let size_prog = load_spec(&[("SizeCheck.tla", size_tla)], "SizeCheck.tla");
+    let size_cfg =
+        parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT Limit = 0\nCONSTANT Size <- Len\nCONSTANT Len <- [Sequences] Limit\n")
+            .unwrap();
+    assert!(
+        !cfg_constants_supported_with_value_defs(&size_prog, &size_cfg),
+        "detached builtin target `Size <- Len; Len <- [Sequences] Limit` must fail closed"
     );
 }

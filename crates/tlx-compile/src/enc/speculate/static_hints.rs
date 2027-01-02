@@ -400,8 +400,11 @@ fn reachable_const_values(base: &InterpModel) -> Vec<Value> {
     let mut consts = Vec::new();
     while let Some(e) = stack.pop() {
         let mut def = |d: DefId, stack: &mut Vec<hir::Expr>| {
+            if ip.has_def_value(d) {
+                return;
+            }
             let d = ip.redirect_def(d);
-            if !seen.insert(d) {
+            if !seen.insert(d) || ip.has_def_value(d) {
                 return;
             }
             let def = &ip.prog.defs[d.idx()];
@@ -479,9 +482,12 @@ pub fn materialize_candidates(base: &InterpModel) -> Vec<DefId> {
     let mut stack: Vec<hir::Expr> = base.invariant_exprs().iter().chain(base.action_property_exprs()).cloned().collect();
     while let Some(e) = stack.pop() {
         if let H::Apply { op: OpRef::Def(d), .. } | H::OpArg(OpRef::Def(d)) = &*e.kind {
+            if ip.has_def_value(*d) {
+                continue;
+            }
             let d = ip.redirect_def(*d);
             let zero = matches!(&*e.kind, H::Apply { args, .. } if args.is_empty());
-            if seen.insert(d) {
+            if seen.insert(d) && !ip.has_def_value(d) {
                 if zero && ip.is_state_cacheable(d) && !strings.applied(d) {
                     out.push(d);
                 }

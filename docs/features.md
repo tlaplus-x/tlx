@@ -119,8 +119,8 @@ ACTION_CONSTRAINT 2, POSTCONDITION 2.
 | `CONSTANT(S) c = v` (integers, strings, TRUE/FALSE, sets) | supported | extensions: negative integers, tuples (TLC does not accept them) |
 | model value `p = p`, model value sets `{p1, p2}` | supported | interning order as SANY |
 | typed model values (`A_p`) and the error when compared with non-model values | supported | error messages tested to agree |
-| `c <- Def` (constant / operator replacement, including parameterized operator constants `F(_) <- Def`) | supported | either side may be an operator symbol (`++ <- PlusPlus`, `Plus <- +`, `\o <- +`) |
-| `c <- [M] Def`, `c = [M] v` (replace definitions in instantiated modules) | supported | corpus MCPaxos, MCLeastCircularSubstring, MCNano pass |
+| `c <- Target` (constant / operator replacement, including parameterized operator constants `F(_) <- Target`) | supported | either side may be an operator symbol (`++ <- PlusPlus`, `Plus <- +`, `\o <- +`); operator-definition targets require matching arity, while bound values (`TRUE`, `FALSE`, `BOOLEAN`, assigned constants, or value-assigned definitions) apply to any arity without evaluating unused arguments |
+| `c <- [M] Target`, `c = [M] v` (replace definitions in instantiated modules) | supported | supports operator-definition targets (arity-checked) and bound value targets (`TRUE`/`FALSE`/`BOOLEAN` or root values); corpus MCPaxos, MCLeastCircularSubstring, MCNano pass |
 | `F(args) = v` (define an operator constant pointwise) | supported | as TLC's OpRcdValue: F applied to other arguments is an error |
 | `INIT` / `NEXT` | supported | |
 | `SPECIFICATION` (including WF/SF fairness) | supported | split into Init, `[][Next]_v` and fairness through LET, operators applied to arguments and parameterized instances, as TLC; a conjunct naming a constant FALSE definition is an error |

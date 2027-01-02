@@ -178,6 +178,75 @@ impl Config {
             _ => None,
         }
     }
+
+    /// Effective unqualified `lhs <- rhs` substitutions (last directive per
+    /// `lhs` wins, preserving first-seen key order — matching TLC's
+    /// `ModelConfig.overrides` table).
+    pub fn effective_plain_substs(&self) -> Vec<(&str, &str)> {
+        let mut out: Vec<(&str, &str)> = Vec::new();
+        for b in &self.constants {
+            if let ConstBinding::Subst { name, op, module: None } = b {
+                if let Some(slot) = out.iter_mut().find(|(l, _)| *l == name.as_str()) {
+                    slot.1 = op.as_str();
+                } else {
+                    out.push((name.as_str(), op.as_str()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Effective module-scoped `lhs <- [module] rhs` substitutions (last
+    /// directive per `(module, lhs)` wins, preserving first-seen key order —
+    /// matching TLC's `ModelConfig.modOverrides` table).
+    pub fn effective_mod_substs(&self) -> Vec<(&str, &str, &str)> {
+        let mut out: Vec<(&str, &str, &str)> = Vec::new();
+        for b in &self.constants {
+            if let ConstBinding::Subst { name, op, module: Some(m) } = b {
+                if let Some(slot) = out.iter_mut().find(|(mm, l, _)| *mm == m.as_str() && *l == name.as_str()) {
+                    slot.2 = op.as_str();
+                } else {
+                    out.push((m.as_str(), name.as_str(), op.as_str()));
+                }
+            }
+        }
+        out
+    }
+
+    /// True when `name` denotes the boolean value `TRUE` in TLC's root `defns`:
+    /// the predefined `TRUE`, a root constant or definition whose effective
+    /// unqualified binding is `TRUE`, or a name whose effective unqualified
+    /// `<-` substitution targets one.
+    ///
+    /// TLC drops such `INVARIANT`, `PROPERTY`, `CONSTRAINT`, and
+    /// `ACTION_CONSTRAINT` entries during configuration processing (before
+    /// requiring `INIT`/`NEXT` for remaining checks). Module-scoped `[M]`
+    /// overrides do not modify `defns` and therefore return `false`.
+    pub fn is_true_const(&self, name: &str) -> bool {
+        let valued_true = |n: &str| n == "TRUE" || matches!(self.last_constant_value(n), Some(CfgValue::Bool(true)));
+        match self.last_constant_subst(name) {
+            Some(target) => valued_true(target),
+            None => valued_true(name),
+        }
+    }
+
+    /// All root definition names referenced by top-level `.cfg` sections, in
+    /// canonical lookup order (`INIT`, `NEXT`, `SPECIFICATION`, `INVARIANT`,
+    /// `PROPERTY`, `CONSTRAINT`, `ACTION_CONSTRAINT`, `SYMMETRY`, `VIEW`,
+    /// `ALIAS`, `POSTCONDITION`, `_POSSIBLE`).
+    pub fn section_names(&self) -> impl Iterator<Item = &str> {
+        let singles = [&self.init, &self.next, &self.specification];
+        let lists = [&self.invariants, &self.properties, &self.constraints, &self.action_constraints];
+        let tail = [&self.symmetry, &self.view, &self.alias];
+        singles
+            .into_iter()
+            .flatten()
+            .chain(lists.into_iter().flatten())
+            .chain(tail.into_iter().flatten())
+            .chain(&self.postconditions)
+            .chain(&self.possible)
+            .map(String::as_str)
+    }
 }
 
 /// The configuration embedded in a `.tla` file as TLC reads it

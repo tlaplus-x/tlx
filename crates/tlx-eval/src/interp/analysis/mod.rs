@@ -218,9 +218,9 @@ impl Interp {
             return ResolvedTarget::Value(v);
         }
         match self.prog.defs[t.idx()].builtin {
-            Some(b) if follow_builtin_override => match self.builtin_override(b) {
-                Some(ov) if ov != t => self.resolve_def_target_inner(ov, false),
-                _ => ResolvedTarget::Builtin(b),
+            Some(b) if follow_builtin_override => match self.def_builtin_override(t, b) {
+                Some(ov) => self.resolve_def_target_inner(ov, false),
+                None => ResolvedTarget::Builtin(b),
             },
             Some(b) => ResolvedTarget::Builtin(b),
             None => ResolvedTarget::Def(t),

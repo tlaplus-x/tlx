@@ -128,13 +128,16 @@ impl Lowerer<'_> {
                 },
                 r => *r,
             };
+            if self.ip.fixed_op_value(r).is_some() {
+                return None;
+            }
             let OpRef::Def(d) = r else { return None };
             if self.ip.is_action_level(d) || self.is_recursive_def(d) {
                 return None;
             }
             let d = self.ip.redirect_def(d);
             let def = &self.ip.prog.defs[d.idx()];
-            if def.builtin.is_some() {
+            if def.builtin.is_some() || self.ip.has_def_value(d) {
                 return None;
             }
             let DefKind::Op(body) = &def.kind else { return None };

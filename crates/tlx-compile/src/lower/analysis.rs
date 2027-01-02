@@ -550,6 +550,25 @@ impl Lowerer<'_> {
     /// bounded before expression lowering runs.
     const CONST_PROBE_BUDGET: usize = 2_048;
 
+    /// Concrete `.cfg` value bound directly to an applied operator or overridden
+    /// builtin (`F <- TRUE`, `F = FALSE`, `ParamC <- C`, `Nat <- BOOLEAN`),
+    /// optionally resolving an operator parameter through `env`. Applying such
+    /// an operator yields the value immediately without evaluating its arguments.
+    fn fixed_apply_value(&self, e: &hir::Expr, env: Option<&LEnv>) -> Option<&Value> {
+        let op = match &*e.kind {
+            H::Apply { op, .. } => match *op {
+                OpRef::Param(l) => match env?.lookup(l, &self.ip.prog)? {
+                    LBind::Op(LOp::Ref(r)) => r,
+                    _ => return None,
+                },
+                other => other,
+            },
+            H::Builtin { op, .. } => OpRef::Builtin(*op),
+            _ => return None,
+        };
+        self.ip.fixed_op_value(op)
+    }
+
     /// Value of `e` if it is a closed constant-level expression.
     pub(super) fn const_value(&self, e: &hir::Expr, env: &LEnv) -> Option<Value> {
         let mut budget = Self::CONST_PROBE_BUDGET;
@@ -557,6 +576,12 @@ impl Lowerer<'_> {
     }
 
     fn const_value_at(&self, e: &hir::Expr, env: &LEnv, depth: usize, budget: &mut usize) -> Option<Value> {
+        // Resolve value-bound operator applications before reading/writing
+        // `const_cache` (so `OpRef::Param` bindings stay env-scoped and unused
+        // arguments are never inspected or evaluated).
+        if let Some(v) = self.fixed_apply_value(e, Some(env)) {
+            return (!v.has_lazy_callable() && !tlx_value::ops::over_set_bound(v)).then(|| v.clone());
+        }
         let key = std::sync::Arc::as_ptr(&e.kind) as *const u8 as usize;
         if let Some((_, v)) = self.const_cache.borrow().get(&key) {
             return v.clone();
@@ -629,6 +654,9 @@ impl Lowerer<'_> {
         include_syntactic_strings: bool,
     ) -> bool {
         let d = self.ip.redirect_def(d);
+        if self.ip.def_value(d).is_some() {
+            return false;
+        }
         match q {
             HirEffectQuery::Volatile { output_ok } => {
                 if !self.def_volatile(d) {
@@ -686,6 +714,11 @@ impl Lowerer<'_> {
     }
 
     fn expr_effect_in(&self, e: &hir::Expr, q: HirEffectQuery, seen: &mut std::collections::HashSet<hir::DefId>) -> bool {
+        // A value-bound operator application yields its fixed value without
+        // evaluating its arguments or original body.
+        if self.fixed_apply_value(e, None).is_some() {
+            return false;
+        }
         let here = match &*e.kind {
             H::Builtin { op, .. } => self.builtin_effect_in(q, *op, true),
             H::Apply { op, .. } => self.op_ref_effect_in(*op, q, seen, false, false),
@@ -871,6 +904,11 @@ impl Lowerer<'_> {
     /// `uses_env_locals`, also through the LET definitions `e` applies
     /// (their bodies see the environment of the LET).
     fn uses_env_locals_at(&self, e: &hir::Expr, env: &LEnv, depth: usize, clean_lets: &mut Vec<hir::DefId>) -> bool {
+        // An environment-independent value-bound operator application ignores
+        // its arguments, so any locals inside them are never read.
+        if self.fixed_apply_value(e, None).is_some() {
+            return false;
+        }
         let here = match &*e.kind {
             H::Local(l) | H::Apply { op: OpRef::Param(l), .. } | H::OpArg(OpRef::Param(l)) => {
                 env.base.lookup(*l).is_some() || env.binds.iter().any(|(x, _)| x == l)
@@ -923,6 +961,11 @@ impl Lowerer<'_> {
             return false;
         }
         *budget -= 1;
+        // An environment-independent value-bound operator application yields
+        // its fixed value without inspecting or evaluating its arguments.
+        if self.fixed_apply_value(e, None).is_some_and(|v| !v.has_lazy_callable()) {
+            return true;
+        }
         let here = match &*e.kind {
             H::Var(_) | H::At => false,
             // LET definitions introduced inside `e` shadow any outer cached

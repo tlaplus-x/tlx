@@ -38,7 +38,7 @@ mod proof_levels;
 mod scope;
 mod subexpr;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -46,7 +46,7 @@ use tlx_front::ast::{self, FileId, Span};
 
 use crate::hir::*;
 pub use crate::source::ModuleOrigin;
-pub use cfg_check::{CfgNameError, CfgRhs, CfgSubstError};
+pub use cfg_check::{CfgNameError, CfgPredefined, CfgRhs, CfgSubstError};
 pub use level::CfgLevelError;
 use subexpr::SelKey;
 
@@ -280,6 +280,7 @@ struct ScopeSnapshot {
 }
 
 /// Where a definition's body comes from, for lazy resolution.
+#[derive(Clone)]
 struct DefSrc {
     ctx: CtxId,
     module: ModIdx,
@@ -411,6 +412,9 @@ pub struct Program {
     /// for, and the entry of each definition reached by a qualified name.
     entry_of: HashMap<DefId, DefId>,
     qualified_entry: HashMap<DefId, DefId>,
+    /// Un-overridden original-body clones created by `.cfg` binding
+    /// (`clone_original_def`), excluded from module/copy lookups.
+    original_clones: HashSet<DefId>,
     worklist: Vec<DefId>,
     /// Stack of definitions currently being resolved (for recording instance
     /// substitution level constraints on their parameters).
@@ -487,6 +491,7 @@ impl Program {
             subexpr_defs: HashMap::new(),
             entry_of: HashMap::new(),
             qualified_entry: HashMap::new(),
+            original_clones: HashSet::new(),
             worklist: Vec::new(),
             resolving_def: Vec::new(),
             def_subst_bounds: Vec::new(),
@@ -878,8 +883,10 @@ impl Program {
 
     /// All definitions with the given (unqualified) name, resolving them.
     pub fn defs_named(&mut self, name: &str) -> Vec<DefId> {
-        let ds: Vec<DefId> =
-            (0..self.defs.len()).map(|i| DefId(i as u32)).filter(|d| &*self.defs[d.idx()].name == name && !self.def_is_let(*d)).collect();
+        let ds: Vec<DefId> = (0..self.defs.len())
+            .map(|i| DefId(i as u32))
+            .filter(|d| &*self.defs[d.idx()].name == name && !self.def_is_let(*d) && !self.original_clones.contains(d))
+            .collect();
         for &d in &ds {
             self.require(d);
         }
@@ -893,7 +900,7 @@ impl Program {
     /// Entry definitions are other nodes (`entry_def`): an entry `d` is only
     /// itself, and the copies of an original leave its entries out.
     pub fn def_copies(&mut self, d: DefId) -> Vec<DefId> {
-        if self.def_is_let(d) || self.entry_of.contains_key(&d) {
+        if self.def_is_let(d) || self.entry_of.contains_key(&d) || self.original_clones.contains(&d) {
             return vec![d];
         }
         let (module, name) = (self.def_src[d.idx()].module, self.defs[d.idx()].name.clone());
@@ -904,6 +911,7 @@ impl Program {
                     && self.defs[c.idx()].name == name
                     && !self.def_is_let(c)
                     && !self.entry_of.contains_key(&c)
+                    && !self.original_clones.contains(&c)
             })
             .collect();
         for &c in &ds {
@@ -918,7 +926,7 @@ impl Program {
     /// unresolved, so a caller that analyses or certifies the override fails
     /// closed instead of inspecting a stale body.
     pub fn resolved_def_copies(&self, d: DefId) -> Option<Vec<DefId>> {
-        if self.def_is_let(d) || self.entry_of.contains_key(&d) {
+        if self.def_is_let(d) || self.entry_of.contains_key(&d) || self.original_clones.contains(&d) {
             return Some(vec![d]);
         }
         let (module, name) = (self.def_src[d.idx()].module, self.defs[d.idx()].name.clone());
@@ -929,9 +937,36 @@ impl Program {
                     && self.defs[c.idx()].name == name
                     && !self.def_is_let(c)
                     && !self.entry_of.contains_key(&c)
+                    && !self.original_clones.contains(&c)
             })
             .collect();
         ds.iter().all(|&c| !matches!(self.defs[c.idx()].kind, crate::hir::DefKind::Pending)).then_some(ds)
+    }
+
+    /// Allocate a fresh resolved definition carrying `d`'s original body,
+    /// parameters, builtin tag, and source metadata (outside module scopes,
+    /// `def_copies`, `defs_named`, and `entry_of`).
+    ///
+    /// Used by `.cfg` binding when a single-hop substitution target or
+    /// top-level config section must evaluate `d`'s original body while `d`
+    /// itself carries a module-scoped override.
+    pub fn clone_original_def(&mut self, d: DefId) -> DefId {
+        self.require(d);
+        let id = DefId(self.defs.len() as u32);
+        self.defs.push(self.defs[d.idx()].clone());
+        self.def_src.push(self.def_src[d.idx()].clone());
+        self.def_inst.push(self.def_inst[d.idx()]);
+        self.def_subst_bounds.push(self.def_subst_bounds[d.idx()].clone());
+        self.original_clones.insert(id);
+        id
+    }
+
+    /// Whether `d` is an un-overridden original-body clone allocated by
+    /// [`Program::clone_original_def`]. Builtin dispatch and analyses must not
+    /// re-apply `builtin_override` to such a detached target.
+    #[inline]
+    pub fn is_original_clone(&self, d: DefId) -> bool {
+        self.original_clones.contains(&d)
     }
 
     /// The entry definitions (see `entry_def`) and the definition each one

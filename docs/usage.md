@@ -302,13 +302,20 @@ NEXT Next
 INVARIANT AtMostLimit
 ```
 
+`<-` also accepts TLC's predefined boolean values (`TRUE`, `FALSE`, `BOOLEAN`) and root
+value-bound constants regardless of operator arity — for example `CONSTANT Act <- FALSE` to
+disable a parameterized action without evaluating its arguments, `CONSTANT Act <- [M] FALSE` inside
+an instantiated module, or `CONSTANT D <- BOOLEAN` to bind a constant to `{FALSE, TRUE}`. Operator
+definitions on the right-hand side still require the same number of arguments as the left-hand
+side, and `<-` still requires a single name rather than a formula (`CONSTANT Limit <- 2 + 1` is a
+configuration syntax error, exit code 150).
+
 Model values are atoms that are equal only to themselves; a spec uses them where a constant stands
 for an arbitrary element (a process, a server). They are not numbers, so using one where `Next`
 expects an integer fails during the initial state: `Error: The argument of <= should be an integer,
 but instead it is: p` (exit code 75, an evaluation error). A string (`CONSTANT Limit = "3"`) fails
 the same way. Omitting the line while the module declares the constant is reported before the
-search starts (exit code 151). `<-` needs an operator name, not a formula: `CONSTANT Limit <- 2 + 1`
-is a configuration syntax error (exit code 150).
+search starts (exit code 151).
 
 ### 2.6 `CONSTRAINT` versus `INVARIANT`
 

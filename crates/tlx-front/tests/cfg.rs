@@ -552,6 +552,62 @@ fn effective_constant_last_wins_and_subst_precedence() {
 }
 
 #[test]
+fn effective_substs_deduplicate_per_scope_and_is_true_const_tracks_plain_defns() {
+    let cfg = ok("
+        CONSTANT F <- Bad
+        CONSTANT F <- TRUE
+        CONSTANT G <- A
+        CONSTANT F <- [M] Bad
+        CONSTANT F <- [M] FALSE
+        CONSTANT F <- [N] TRUE
+        CONSTANT ValTrue = TRUE
+        CONSTANT AliasTrue <- ValTrue
+        CONSTANT Overridden = TRUE
+        CONSTANT Overridden <- RealInv
+        CONSTANT ScopedTrue <- [M] TRUE
+        CONSTANT ScopedValTrue = [M] TRUE
+    ");
+
+    assert_eq!(cfg.effective_plain_substs(), vec![("F", "TRUE"), ("G", "A"), ("AliasTrue", "ValTrue"), ("Overridden", "RealInv")]);
+    assert_eq!(cfg.effective_mod_substs(), vec![("M", "F", "FALSE"), ("N", "F", "TRUE"), ("M", "ScopedTrue", "TRUE")]);
+
+    assert!(cfg.is_true_const("TRUE"));
+    assert!(cfg.is_true_const("F"));
+    assert!(cfg.is_true_const("ValTrue"));
+    assert!(cfg.is_true_const("AliasTrue"));
+    assert!(!cfg.is_true_const("Overridden"));
+    assert!(!cfg.is_true_const("ScopedTrue"));
+    assert!(!cfg.is_true_const("ScopedValTrue"));
+    assert!(!cfg.is_true_const("G"));
+}
+
+#[test]
+fn section_names_preserves_canonical_lookup_order() {
+    let cfg = parse_cfg(
+        "\
+_POSSIBLE Pos1 Pos2
+POSTCONDITION Post1
+ALIAS Al
+VIEW Vw
+SYMMETRY Sym
+ACTION_CONSTRAINT Ac1 Ac2
+CONSTRAINT C1
+PROPERTY P1 P2
+INVARIANT Inv1 Inv2
+SPECIFICATION Spec
+NEXT Nxt
+INIT Ini
+",
+    )
+    .unwrap();
+    let names: Vec<&str> = cfg.section_names().collect();
+    assert_eq!(
+        names,
+        vec!["Ini", "Nxt", "Spec", "Inv1", "Inv2", "P1", "P2", "C1", "Ac1", "Ac2", "Sym", "Vw", "Al", "Post1", "Pos1", "Pos2"]
+    );
+}
+
+#[test]
 fn resolve_cfg_path_and_read_cfg_text() {
     use tlx_front::cfg::{read_cfg_text, resolve_cfg_path};
 

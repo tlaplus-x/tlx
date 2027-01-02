@@ -255,6 +255,16 @@ impl Interp {
         if let Some(d) = self.builtin_override(op) {
             return self.apply_overridden(d, args, env, cx, span);
         }
+        self.builtin_raw(op, args, env, cx, span)
+    }
+
+    /// Evaluate standard-module builtin `op` directly without checking
+    /// `builtin_override(op)` — used by `builtin` after override dispatch and
+    /// by detached single-hop `DefId` targets (`Program::is_original_clone`).
+    pub(crate) fn builtin_raw(self: &Arc<Self>, op: B, args: &[Expr], env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
+        if let Some((m, n)) = op.java_only_name() {
+            return Err(EvalError::at(tlx_sema::builtins::unsupported_error(m, n), span));
+        }
         match op {
             B::Prime => {
                 if !cx.can_prime() {
@@ -309,7 +319,7 @@ impl Interp {
                     _ => TO_STRING,
                 };
                 let set = java_override(sig, Value::set_from(vs))?;
-                self.builtin_values(op, &[set], cx, span)
+                self.builtin_values_raw(op, &[set], cx, span)
             }
             B::Always | B::Eventually | B::LeadsTo | B::WhilePlus => {
                 Err(EvalError::at(format!("`{}` cannot be evaluated by the explicit-state checker", op.name()), span))
@@ -327,20 +337,20 @@ impl Interp {
                     let x = self.eval_cow(x, env, cx)?;
                     builtin1(op, &x).map_err(|e| e.with_span(span))
                 }
-                [] => self.builtin_values(op, &[], cx, span),
-                [x] => self.builtin_values(op, &[self.eval(x, env, cx)?], cx, span),
+                [] => self.builtin_values_raw(op, &[], cx, span),
+                [x] => self.builtin_values_raw(op, &[self.eval(x, env, cx)?], cx, span),
                 [x, y] => {
                     let x = self.eval(x, env, cx)?;
-                    self.builtin_values(op, &[x, self.eval(y, env, cx)?], cx, span)
+                    self.builtin_values_raw(op, &[x, self.eval(y, env, cx)?], cx, span)
                 }
                 [x, y, z] => {
                     let x = self.eval(x, env, cx)?;
                     let y = self.eval(y, env, cx)?;
-                    self.builtin_values(op, &[x, y, self.eval(z, env, cx)?], cx, span)
+                    self.builtin_values_raw(op, &[x, y, self.eval(z, env, cx)?], cx, span)
                 }
                 _ => {
                     let vs = args.iter().map(|a| self.eval(a, env, cx)).collect::<EResult<Vec<_>>>()?;
-                    self.builtin_values(op, &vs, cx, span)
+                    self.builtin_values_raw(op, &vs, cx, span)
                 }
             },
         }
@@ -400,6 +410,16 @@ impl Interp {
                 return Ok(v.clone());
             }
             return self.apply_opval_values(&OpVal::Ref(OpRef::Def(self.redirect_def(d))), a.to_vec(), cx, span);
+        }
+        self.builtin_values_raw(op, a, cx, span)
+    }
+
+    /// Strict built-ins on evaluated arguments without checking
+    /// `builtin_override(op)` — used by `builtin_values`, `builtin_raw`, and
+    /// detached single-hop `DefId` targets (`Program::is_original_clone`).
+    pub(crate) fn builtin_values_raw(self: &Arc<Self>, op: B, a: &[Value], cx: &Ctx, span: Span) -> EResult<Value> {
+        if let Some((m, n)) = op.java_only_name() {
+            return Err(EvalError::at(tlx_sema::builtins::unsupported_error(m, n), span));
         }
         // `CSVRead` reads its columns through `force_seq` (a function over
         // `1..n` is a sequence). Normalize them once so the cache key and the

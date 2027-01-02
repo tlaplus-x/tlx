@@ -328,9 +328,10 @@ cross-checked against an independent `.cfg` re-derivation (`defSubstDeclared`). 
 declared-vs-applied agreement (`def_subst_bindings_match`), lifts the ordinary and constrained
 certificates via `const_subst_certificate` / `const_subst_constrained_certificate`
 (`def_subst_sound` / `def_subst_constrained_sound`), and bundles them in
-`certificate_with_overrides`. A declaration that mismatches what the lowering applied, a cyclic
-or recursive replacement target, or an unsupported module-scoped/impure/arity-changing override
-refuses certification.
+`certificate_with_overrides`. A declaration that mismatches what the lowering applied, an
+overridden/chained replacement target, a cyclic or recursive replacement target, a module-scoped
+top-level section head, or an unsupported parameterized-instance module-scoped/value-target/impure/arity-changing
+override refuses certification.
 
 ```sh
 ./target/release/tlx check proofs/symmetry/Override.tla -config proofs/symmetry/Override.cfg -tlc

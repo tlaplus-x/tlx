@@ -60,8 +60,11 @@ pub struct Interp {
     pub(crate) consts: Vec<Option<ConstVal>>,
     /// `Def = value` overrides from the cfg.
     pub(crate) def_value: DefTable<Value>,
-    /// `Def <- Other` overrides from the cfg.
+    /// `Def <- Other` overrides from the cfg (acyclic, single-hop).
     pub(crate) def_redirect: DefTable<DefId>,
+    /// Un-overridden original-body clones for definitions carrying only a
+    /// module-scoped override, used for direct top-level `.cfg` section evaluation.
+    section_orig: HashMap<DefId, DefId>,
     /// 0-ary, non-LET constant-level definitions (cached in `const_cache`).
     pub(crate) def_const: Vec<bool>,
     /// Function definitions `f[x \in S] == e` whose body refers to `f`.
@@ -395,7 +398,7 @@ impl Interp {
         cfg::intern_cfg(&cfg);
         cfg::intern_sources(&mut prog);
         let constant_defns = prog.tlc_constant_defn_order();
-        let cfg::CfgBindings { consts, def_value, def_redirect } = cfg::bind_cfg(&mut prog, &cfg)?;
+        let cfg::CfgBindings { consts, def_value, def_redirect, section_orig } = cfg::bind_cfg(&mut prog, &cfg)?;
         if let Some(e) = prog.take_errors().first() {
             return Err(EvalError::at(e.message.clone(), e.span));
         }
@@ -427,6 +430,7 @@ impl Interp {
             consts,
             def_value,
             def_redirect,
+            section_orig,
             compatibility: Default::default(),
             def_const: Vec::new(),
             def_recursive_fn: Vec::new(),
@@ -524,13 +528,27 @@ impl Interp {
         consts.chain(self.def_value.values().cloned()).collect()
     }
 
-    /// Follow cfg `Def <- Other` redirections.
+    /// Follow a cfg `Def <- Other` redirection or un-overridden instance-entry
+    /// alias. Guaranteed single-hop, acyclic, and idempotent by `bind_cfg`.
     pub fn redirect_def(&self, d: DefId) -> DefId {
-        let mut d = d;
-        while let Some(&t) = self.def_redirect.get(&d) {
-            d = t;
-        }
-        d
+        self.def_redirect.get(&d).copied().unwrap_or(d)
+    }
+
+    /// Definition to evaluate for a top-level `.cfg` section reference
+    /// (`INVARIANT`, `INIT`, `NEXT`, `SPECIFICATION`, `PROPERTY`, `CONSTRAINT`,
+    /// `ACTION_CONSTRAINT`, `VIEW`, `SYMMETRY`, `ALIAS`, `POSTCONDITION`,
+    /// `_POSSIBLE`). When `d` carries only a module-scoped override, returns
+    /// its un-overridden original-body clone so the section evaluates `d`'s
+    /// body directly (matching TLC's `SpecProcessor`), while nested calls to
+    /// `d` inside expressions still see the scoped override.
+    pub fn section_def(&self, d: DefId) -> DefId {
+        self.section_orig.get(&d).copied().unwrap_or(d)
+    }
+
+    /// Whether `d` is an un-overridden original-body clone created for a
+    /// module-scoped section definition.
+    pub(crate) fn is_section_orig(&self, d: DefId) -> bool {
+        self.section_orig.values().any(|&v| v == d)
     }
 
     /// Whether the cfg assigns a value to definition `d` (`Def = v`).
@@ -622,6 +640,32 @@ impl Interp {
 
     pub fn has_def_value(&self, d: DefId) -> bool {
         self.def_value.contains_key(&d)
+    }
+
+    /// Concrete `.cfg` value bound directly to definition `d` (`Def = v`,
+    /// `Def <- TRUE`, `Def <- Const`, `Def <- [M] v`, ...).
+    ///
+    /// Does not chase `def_redirect`: `bind_cfg` already resolves plain target
+    /// values into `def_value[d]` and detaches targets that carry module-scoped
+    /// overrides onto un-overridden clones, matching TLC's single-hop lookup.
+    pub fn def_value(&self, d: DefId) -> Option<&Value> {
+        self.def_value.get(&d)
+    }
+
+    /// Concrete `.cfg` value bound directly to operator reference `op`, if any.
+    /// Applying `op` to any arguments yields this value without evaluating them.
+    pub fn fixed_op_value(&self, op: OpRef) -> Option<&Value> {
+        match op {
+            OpRef::Def(d) => self.def_value(d),
+            OpRef::Const(c) => match &self.consts[c.idx()] {
+                Some(ConstVal::Value(v)) => Some(v),
+                Some(ConstVal::Def(d) | ConstVal::Op(OpRef::Def(d))) => self.def_value(*d),
+                Some(ConstVal::Op(OpRef::Builtin(b))) => self.builtin_override(*b).and_then(|d| self.def_value(d)),
+                _ => None,
+            },
+            OpRef::Builtin(b) => self.builtin_override(b).and_then(|d| self.def_value(d)),
+            OpRef::Param(_) => None,
+        }
     }
 
     /// 0-ary constant-level (cached) definition.
@@ -785,6 +829,18 @@ impl Interp {
             return None;
         }
         self.builtin_override.iter().find(|(x, _)| *x == b).map(|(_, d)| *d)
+    }
+
+    /// The override of builtin `b` as seen from definition `d`: `None` when `d`
+    /// is a detached original-body clone (`Program::is_original_clone`) or is
+    /// itself the overriding definition, so single-hop detached targets preserve
+    /// the original builtin while direct calls still observe the override.
+    #[inline]
+    pub(crate) fn def_builtin_override(&self, d: DefId, b: Builtin) -> Option<DefId> {
+        if self.prog.is_original_clone(d) {
+            return None;
+        }
+        self.builtin_override(b).filter(|&ov| ov != d)
     }
 
     /// `\div` is floor division (Integers loaded) rather than TLC's Naturals quirk.

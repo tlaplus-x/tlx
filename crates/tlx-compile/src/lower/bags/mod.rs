@@ -621,7 +621,7 @@ impl Lowerer<'_> {
     pub(super) fn typed_fold_bag(&mut self, args: &[hir::Expr], env: &LEnv, st: &St, target: Option<ShapeId>) -> Option<Expr> {
         let [op_hir, base_hir, bag_hir] = args else { return None };
         let op = self.op_arg(op_hir, env).ok()?;
-        if self.is_literal_op(&op, env) {
+        if self.is_non_operator_arg(&op, env) {
             return None;
         }
         self.try_speculative(|this| {

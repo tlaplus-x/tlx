@@ -674,6 +674,10 @@ impl Interp {
             let mut empty = EnvScope::<DeferPurity>::default();
             return self.def_purity_walk(ov, &Env::EMPTY, &mut empty, defs, depth + 1, in_enabled);
         }
+        self.builtin_purity_raw(b, in_enabled)
+    }
+
+    fn builtin_purity_raw(&self, b: Builtin, in_enabled: bool) -> DeferPurity {
         if self.is_effectful_builtin(b) || matches!(b, Builtin::Always | Builtin::Eventually | Builtin::LeadsTo | Builtin::WhilePlus) {
             return DeferPurity::Impure;
         }
@@ -844,7 +848,11 @@ impl Interp {
             return if self.value_may_have_effects(v) { DeferPurity::Impure } else { DeferPurity::Constant };
         }
         if let Some(b) = self.prog.defs[t.idx()].builtin {
-            return self.builtin_purity(b, defs, depth, in_enabled);
+            return if self.prog.is_original_clone(t) {
+                self.builtin_purity_raw(b, in_enabled)
+            } else {
+                self.builtin_purity(b, defs, depth, in_enabled)
+            };
         }
         let def = &self.prog.defs[t.idx()];
         let mode = in_enabled as usize;

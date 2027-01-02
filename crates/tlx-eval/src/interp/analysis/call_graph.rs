@@ -204,10 +204,8 @@ impl Interp {
                 let mut ds = Vec::new();
                 let def = &self.prog.defs[i];
                 if let Some(b) = def.builtin {
-                    if let Some(ov) = self.builtin_override(b) {
-                        if ov != d {
-                            ds.push(ov);
-                        }
+                    if let Some(ov) = self.def_builtin_override(d, b) {
+                        ds.push(ov);
                     }
                 }
                 for_each_def_expr(&def.kind, |e| self.collect_def_refs(e, &mut ds));
@@ -326,10 +324,8 @@ impl Interp {
             }
             let def = &self.prog.defs[i];
             if let Some(b) = def.builtin {
-                if let Some(ov) = self.builtin_override(b) {
-                    if ov != d {
-                        ov_deps.push(ov);
-                    }
+                if let Some(ov) = self.def_builtin_override(d, b) {
+                    ov_deps.push(ov);
                 }
             }
             for_each_def_expr(&def.kind, |e| {
@@ -362,7 +358,7 @@ impl Interp {
                 continue;
             }
             if let Some(b) = self.prog.defs[i].builtin {
-                if !matches!(self.builtin_override(b), Some(ov) if ov != d) {
+                if self.def_builtin_override(d, b).is_none() {
                     is_const[i] = self.builtin_is_const(b, startup);
                 }
                 continue;
@@ -489,8 +485,7 @@ impl Interp {
                         found
                     }
                 };
-                let builtin_eff =
-                    def.builtin.is_some_and(|b| !matches!(self.builtin_override(b), Some(ov) if ov != d) && self.is_effectful_builtin(b));
+                let builtin_eff = def.builtin.is_some_and(|b| self.def_builtin_override(d, b).is_none() && self.is_effectful_builtin(b));
                 local || builtin_eff
             })
             .collect();
@@ -545,8 +540,7 @@ impl Interp {
                     found
                 }
             };
-            let builtin_eff =
-                def.builtin.is_some_and(|b| !matches!(self.builtin_override(b), Some(ov) if ov != d) && self.is_effectful_builtin(b));
+            let builtin_eff = def.builtin.is_some_and(|b| self.def_builtin_override(d, b).is_none() && self.is_effectful_builtin(b));
             eff.push(local || builtin_eff);
         }
         propagate(&mut eff, &[const_deps, act_deps, override_deps], true);
@@ -582,10 +576,8 @@ impl Interp {
                 continue;
             }
             if let Some(b) = self.prog.defs[i].builtin {
-                if let Some(ov) = self.builtin_override(b) {
-                    if ov != d {
-                        deps[i].push(ov);
-                    }
+                if let Some(ov) = self.def_builtin_override(d, b) {
+                    deps[i].push(ov);
                 } else if !self.constant_level_builtin(b) {
                     closed_ok[i] = false;
                 }
@@ -701,7 +693,7 @@ impl Interp {
             }
             let def = &self.prog.defs[i];
             if let Some(b) = def.builtin {
-                let ok = matches!(self.builtin_override(b), Some(ov) if ov != d)
+                let ok = self.def_builtin_override(d, b).is_some()
                     || (def.params.iter().all(|p| self.prog.locals[p.idx()].arity == 0) && crate::memo::builtin_is_cheap_actual(b));
                 cheap.push(ok);
                 continue;

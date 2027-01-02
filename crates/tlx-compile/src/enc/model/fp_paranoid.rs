@@ -447,7 +447,13 @@ impl EncModel {
                     Some(Value::tuple(parts))
                 }
                 H::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
+                    if ip.has_def_value(*d) {
+                        return None;
+                    }
                     let d = ip.redirect_def(*d);
+                    if ip.has_def_value(d) {
+                        return None;
+                    }
                     let DefKind::Op(body) = &ip.prog.defs[d.idx()].kind else { return None };
                     build_expected(ip, body, vals, vars)
                 }

@@ -734,7 +734,11 @@ impl Interp {
             return local::get(self.uid, &self.live_token, Slot::Def(d.idx()), || Ok(v.clone()));
         }
         if let Some(b) = self.prog.defs[d.idx()].builtin {
-            return self.builtin(b, &[], env, cx, span);
+            return if self.prog.is_original_clone(d) {
+                self.builtin_raw(b, &[], env, cx, span)
+            } else {
+                self.builtin(b, &[], env, cx, span)
+            };
         }
         if cx.keep_lazy() {
             return self.call_def_keep_lazy(d, env, cx, span);

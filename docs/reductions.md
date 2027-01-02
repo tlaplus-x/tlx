@@ -242,17 +242,24 @@ under a declared `SYMMETRY` keep the declared `VIEW` search completely intact an
 `-stats` (a full-retention bijective tuple `VIEW` under a declared `SYMMETRY` is eligible for certification in §2.6). Connected certificate
 coverage includes state `CONSTRAINT`, `ACTION_CONSTRAINT`, implied-init `PROPERTY`,
 `[][A]_sub` action `PROPERTY` conjuncts, equivariant temporal `PROPERTY` and `WF`/`SF` obligations
-(via `TemporalSymCertificate.lean`), and `.cfg` substitutions (emitting
+(via `TemporalSymCertificate.lean`), and eligible single-hop `.cfg` substitutions (emitting
 `ConstrainedCertificate` theorems when any constrained check is active), while excluding
-`ALIAS`, `POSTCONDITION`, `_POSSIBLE`, and
-module-scoped/cyclic/recursive/impure/arity-changing overrides. A zero-arity definition the
-configuration assigns a literal (`Def = value`) is applied the same way as a `<-` override by the
-equivariant symmetry lowering: the configured literal is spliced in at every use site and recorded
-in the same obligation. State projections keep refusing `Def = value` bindings. A pure, non-recursive,
-arity-preserving definition override (`Timeout <- MCTimeout`, a parameterized
-`CONSTANT C(_, _) <- Def`, a chain, or a builtin definition) is applied by the certified lowering;
-every applied use site is recorded as its alpha-canonical HIR (`defSubstAppliedCanonical`) and
-cross-checked against an independent `.cfg` re-derivation (`defSubstDeclared`), with
+`ALIAS`, `POSTCONDITION`, `_POSSIBLE`, overridden/chained substitution targets, module-scoped
+top-level `.cfg` section heads, parameterized-instance module-scoped overrides, value-target `<-`
+overrides, and doubly-bound/cyclic/recursive/impure/arity-changing overrides (see
+[optimization.md](optimization.md#proof-coverage)). A zero-arity non-builtin definition the
+configuration assigns a literal (`Def = value` or eligible un-parameterized `Def = [M] value`) is
+applied the same way as a `<-` override by the equivariant symmetry, fresh-slot allocator symmetry,
+and tau-confluence lowerings: the configured literal is spliced in at every use site and recorded
+in the same obligation. State projections, choice-irrelevant symmetry, `stubborn-por`, and
+`sweep-line-progress` keep refusing `Def = value` / `Def = [M] value` bindings. A pure,
+non-recursive, arity-preserving single-hop definition override (`Timeout <- MCTimeout`, a pure
+non-variadic builtin definition, a parameterized `CONSTANT C(_, _) <- Def`, or an eligible
+non-section-head module-scoped `Def <- [M] OtherDef` on an un-parameterized instance) is applied by
+the certified lowering; any definition, builtin, or constant substitution whose target itself
+carries an override fails closed rather than following a chain. Every applied use site is recorded
+as its alpha-canonical HIR (`defSubstAppliedCanonical`, qualifying module-scoped sites as `[M]Def`)
+and cross-checked against an independent `.cfg` re-derivation (`defSubstDeclared`), with
 `def_subst_bindings_match`, `def_subst_sound` / `def_subst_constrained_sound`, and
 `certificate_with_overrides` emitted structurally across standalone and composed constrained
 certificates alike. Recursive replacement targets stay refused. A `.cfg` set of `k`-subsets over a symmetric group may also mix key-free fixed atoms

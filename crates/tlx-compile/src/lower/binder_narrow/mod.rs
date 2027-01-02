@@ -771,8 +771,11 @@ fn cardinality_arg<'a>(ip: &Interp, e: &'a hir::Expr) -> Option<&'a hir::Expr> {
             Some(&args[0])
         }
         H::Apply { op: OpRef::Def(d), args } if args.len() == 1 => {
+            if ip.has_def_value(*d) {
+                return None;
+            }
             let rd = ip.redirect_def(*d);
-            (ip.prog.defs[rd.idx()].builtin == Some(B::Cardinality)).then(|| &args[0])
+            (!ip.has_def_value(rd) && ip.prog.defs[rd.idx()].builtin == Some(B::Cardinality)).then(|| &args[0])
         }
         _ => None,
     }
