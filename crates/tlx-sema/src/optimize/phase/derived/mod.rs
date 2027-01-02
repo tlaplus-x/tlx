@@ -24,6 +24,7 @@ use crate::{hir::*, Program};
 use super::{
     branches_with_if,
     domain::Domains,
+    erasure::record_fields::RecordSchema,
     simplify_pure_const_with,
     sym_norm::SymNormalizer,
     sym_totality::{collect_const_info, TotalityChecker},
@@ -119,7 +120,7 @@ pub(in crate::optimize::phase) struct DerivedBranchInfo {
 /// Complete certified inductive derived-state plan over normalized branches.
 #[derive(Clone, Debug)]
 pub(in crate::optimize::phase) struct DerivedPlan {
-    pub(in crate::optimize::phase) schemas: BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    pub(in crate::optimize::phase) schemas: BTreeMap<VarId, RecordSchema>,
     pub(in crate::optimize::phase) core_coords: Vec<CoreCoord>,
     pub(in crate::optimize::phase) kmap_vars: Vec<VarId>,
     pub(in crate::optimize::phase) scalar_entries: Vec<DerivedSpecEntry>,

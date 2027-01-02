@@ -23,7 +23,7 @@ use super::super::{
     cert::push_constrained_corollaries,
     derived::{emit::write_derived_spec_tables, DerivedPlan},
     erasure::{emit::Emitter as ErasureEmitter, ErasurePlan},
-    Branch, CheckSpec,
+    Branch,
 };
 
 pub(super) const FIELD_INIT_IFF_PROD: &str =
@@ -32,71 +32,19 @@ pub(super) const FIELD_INIT_IFF_PROD: &str =
 pub(super) const FIELD_INIT_IFF_CURRIED: &str =
     "fun s => ⟨fun ⟨b, w, hi, hs⟩ => ⟨s.1, b, w, hi, hs⟩, fun ⟨c, b, w, hi, hs⟩ => by have hc : s.1 = c := congrArg Prod.fst hs; subst hc; exact ⟨b, w, hi, hs⟩⟩";
 
-/// Lowered erasure stage data shared across standalone and composed Lean
-/// certificate emitters.
+/// Lowered whole-variable erasure stage data for flat `ErasureRule.Model`
+/// downstream bridges (`FieldStage`, `FieldSymStage`, `EquivStage`).
 pub(super) struct PreparedErasureStage {
     pub(super) slot_count: usize,
     pub(super) atoms: Vec<String>,
-    pub(super) init_guards: Vec<String>,
     pub(super) init_updates: Vec<String>,
-    pub(super) step_guards: Vec<String>,
     pub(super) step_updates: Vec<String>,
 }
 
-/// Lowered observation/constraint atom calls paired with a
-/// [`PreparedErasureStage`] when `Erasure` is the innermost stage.
-pub(super) struct PreparedErasureObs {
-    pub(super) obs: Vec<String>,
-    pub(super) init_obs: Vec<String>,
-    pub(super) constraints: Vec<String>,
-    pub(super) action_constraints: Vec<String>,
-    pub(super) action_obs: Vec<String>,
-}
-
-fn prepare_erasure_stage_inner(
-    program: &Program,
-    eplan: &ErasurePlan,
-    initial: &[Branch],
-    steps: &[Branch],
-    spec: Option<CheckSpec<'_>>,
-    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
-) -> Option<(PreparedErasureStage, Option<PreparedErasureObs>)> {
-    let mut emitter = ErasureEmitter::new(program, &eplan.omitted_whole, &eplan.partial, &eplan.schemas, opaque_vars);
-    if emitter.slots.is_empty() {
-        return None;
-    }
-    let init_pairs: Vec<(String, String)> = initial.iter().map(|b| emitter.branch(b, false)).collect::<Option<_>>()?;
-    let step_pairs: Vec<(String, String)> = steps.iter().map(|b| emitter.branch(b, true)).collect::<Option<_>>()?;
-    let obs = if let Some(s) = spec {
-        let lower_state = |em: &mut ErasureEmitter<'_>, es: &[crate::hir::Expr]| -> Option<Vec<String>> {
-            es.iter().map(|e| Some(format!("sem.observe {} c", em.atom(e)?))).collect()
-        };
-        let lower_action = |em: &mut ErasureEmitter<'_>, es: &[crate::hir::Expr]| -> Option<Vec<String>> {
-            es.iter().map(|e| Some(format!("sem.actionObserve {} c d", em.atom(e)?))).collect()
-        };
-        Some(PreparedErasureObs {
-            obs: lower_state(&mut emitter, s.invariants)?,
-            init_obs: lower_state(&mut emitter, s.init_props)?,
-            constraints: lower_state(&mut emitter, s.constraints)?,
-            action_constraints: lower_action(&mut emitter, s.action_constraints)?,
-            action_obs: lower_action(&mut emitter, s.action_props)?,
-        })
-    } else {
-        None
-    };
-    let (init_guards, init_updates) = init_pairs.into_iter().unzip();
-    let (step_guards, step_updates) = step_pairs.into_iter().unzip();
-    let stage = PreparedErasureStage {
-        slot_count: emitter.slots.len(),
-        atoms: emitter.atoms,
-        init_guards,
-        init_updates,
-        step_guards,
-        step_updates,
-    };
-    Some((stage, obs))
-}
-
+/// Prepare a whole-variable erasure stage for flat `ErasureRule.Model` bridges.
+/// Fails closed (`None`) whenever any partial record-leaf split is present, so
+/// partial fixed-record splits can never bypass a checked inductive `RecordSchema`
+/// proof.
 pub(super) fn prepare_erasure_stage(
     program: &Program,
     eplan: &ErasurePlan,
@@ -104,19 +52,18 @@ pub(super) fn prepare_erasure_stage(
     steps: &[Branch],
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
 ) -> Option<PreparedErasureStage> {
-    prepare_erasure_stage_inner(program, eplan, initial, steps, None, opaque_vars).map(|(stage, _)| stage)
-}
-
-pub(super) fn prepare_erasure_stage_with_obs(
-    program: &Program,
-    eplan: &ErasurePlan,
-    initial: &[Branch],
-    steps: &[Branch],
-    spec: CheckSpec<'_>,
-    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
-) -> Option<(PreparedErasureStage, PreparedErasureObs)> {
-    let (stage, obs) = prepare_erasure_stage_inner(program, eplan, initial, steps, Some(spec), opaque_vars)?;
-    Some((stage, obs?))
+    if !eplan.partial.is_empty() {
+        return None;
+    }
+    let mut emitter = ErasureEmitter::new(program, &eplan.omitted_whole, &eplan.partial, &eplan.schemas, opaque_vars);
+    if emitter.slots.is_empty() {
+        return None;
+    }
+    let init_pairs: Vec<(String, String)> = initial.iter().map(|b| emitter.branch(b, false)).collect::<Option<_>>()?;
+    let step_pairs: Vec<(String, String)> = steps.iter().map(|b| emitter.branch(b, true)).collect::<Option<_>>()?;
+    let (_, init_updates) = init_pairs.into_iter().unzip::<String, String, Vec<_>, Vec<_>>();
+    let (_, step_updates) = step_pairs.into_iter().unzip::<String, String, Vec<_>, Vec<_>>();
+    Some(PreparedErasureStage { slot_count: emitter.slots.len(), atoms: emitter.atoms, init_updates, step_updates })
 }
 
 pub(super) fn write_erasure_atom_defs(out: &mut String, erasure: &PreparedErasureStage) {
@@ -322,16 +269,20 @@ pub(super) fn write_derived_stage_namespace(
     "DerivedStage."
 }
 
-pub(super) fn write_derived_frame_cond(out: &mut String, step_pfx: &str) {
+pub(super) fn write_derived_frame_cond_ty(out: &mut String, step_pfx: &str, state_ty: &str) {
     writeln!(
         out,
-        "def derivedFrameCond (sb : Fin DerivedStage.StepCount) (c d : C) (w : W) : Prop :=\n\
+        "def derivedFrameCond (sb : Fin DerivedStage.StepCount) (c d : {state_ty}) (w : W) : Prop :=\n\
          \x20 (∀ idx : Fin DerivedStage.CoreCount, {step_pfx}coreWrites sb idx = false → sem.readScalar d idx = sem.readScalar c idx) ∧\n\
          \x20 (∀ idx : Fin DerivedStage.KMapCount, ∀ k : K,\n\
          \x20   {step_pfx}kmapWritesGlobal sb idx = false → (k ≠ sem.actor sb w ∨ {step_pfx}kmapWritesActor sb idx = false) →\n\
          \x20   sem.readKMap d idx k = sem.readKMap c idx k)"
     )
     .unwrap();
+}
+
+pub(super) fn write_derived_frame_cond(out: &mut String, step_pfx: &str) {
+    write_derived_frame_cond_ty(out, step_pfx, "C");
 }
 
 pub(super) fn write_framed_field_model(out: &mut String, step_pfx: &str, has_deps: bool) {

@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::record_fields::{
-    branch_record_binding, collect_reads, extract_var_field_read, PartialRecordPlan, ReadCoord, RecordBranchBinding,
+    branch_record_binding, collect_reads, extract_var_field_read, PartialRecordPlan, ReadCoord, RecordBranchBinding, RecordSchema,
 };
 
 /// A retained state coordinate appearing directly as a component of a fairness
@@ -77,28 +77,10 @@ pub(super) fn reads_independent_of_hidden(
     e: &Expr,
     omitted_whole: &[VarId],
     partial: &BTreeMap<VarId, PartialRecordPlan>,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
 ) -> bool {
-    let mut reads = BTreeSet::new();
-    if !collect_reads(e, schemas, opaque_vars, false, &mut reads) {
-        return false;
-    }
-    for r in reads {
-        match r {
-            ReadCoord::Whole(v) => {
-                if omitted_whole.contains(&v) || partial.contains_key(&v) {
-                    return false;
-                }
-            }
-            ReadCoord::Field(v, f) => {
-                if omitted_whole.contains(&v) || partial.get(&v).is_some_and(|p| p.dead_fields.contains(&f)) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    super::record_fields::expr_reads_independent_of_hidden(e, omitted_whole, partial, schemas, opaque_vars, false)
 }
 
 fn flatten_sub_components<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -116,7 +98,7 @@ pub(super) fn analyze_fair_sub(
     sub: &Expr,
     omitted_whole: &[VarId],
     partial: &BTreeMap<VarId, PartialRecordPlan>,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
 ) -> SubAnalysis {
     let mut components = Vec::new();
@@ -132,10 +114,14 @@ pub(super) fn analyze_fair_sub(
                 mentions_hidden = true;
             } else if let Some(plan) = partial.get(v) {
                 mentions_hidden = true;
-                for f in &plan.live_fields {
-                    let atom = SubAtom::Field(*v, f.clone());
-                    if !retained_atoms.contains(&atom) {
-                        retained_atoms.push(atom);
+                for path in plan.live_leaves() {
+                    if let [f] = path.as_slice() {
+                        let atom = SubAtom::Field(*v, f.clone());
+                        if !retained_atoms.contains(&atom) {
+                            retained_atoms.push(atom);
+                        }
+                    } else {
+                        return SubAnalysis::Unsupported;
                     }
                 }
             } else {
@@ -148,7 +134,7 @@ pub(super) fn analyze_fair_sub(
         }
         if let Some((v, f)) = extract_var_field_read(comp) {
             if schemas.contains_key(&v) {
-                if omitted_whole.contains(&v) || partial.get(&v).is_some_and(|p| p.dead_fields.contains(&f)) {
+                if omitted_whole.contains(&v) || partial.get(&v).is_some_and(|p| p.subtree_has_dead(std::slice::from_ref(&f))) {
                     mentions_hidden = true;
                 } else {
                     let atom = SubAtom::Field(v, f);
@@ -171,18 +157,14 @@ pub(super) fn analyze_fair_sub(
             return SubAnalysis::Unsupported;
         }
         for r in reads {
-            match r {
-                ReadCoord::Whole(v) if omitted_whole.contains(&v) || partial.contains_key(&v) => {
-                    force_live.push(ReadCoord::Whole(v));
+            let is_hidden =
+                omitted_whole.contains(&r.var) || partial.get(&r.var).is_some_and(|p| r.is_whole() || p.subtree_has_dead(&r.path));
+            if is_hidden {
+                if schemas.contains_key(&r.var) {
+                    force_live.push(r);
+                } else {
+                    force_live.push(ReadCoord::whole(r.var));
                 }
-                ReadCoord::Field(v, f) if omitted_whole.contains(&v) || partial.get(&v).is_some_and(|p| p.dead_fields.contains(&f)) => {
-                    if schemas.contains_key(&v) {
-                        force_live.push(ReadCoord::Field(v, f));
-                    } else {
-                        force_live.push(ReadCoord::Whole(v));
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -522,7 +504,7 @@ pub(super) fn find_branch_change_witness(
     branch: &Branch,
     retained_atoms: &[SubAtom],
     partial: &BTreeMap<VarId, PartialRecordPlan>,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     totality: &TotalityChecker<'_>,
 ) -> Option<ChangeWitness> {
     // 1. Check `~(UNCHANGED <<u_1, ..., u_r>>)` where EVERY `u_i` is in `retained_atoms`.
@@ -556,10 +538,12 @@ pub(super) fn find_branch_change_witness(
                 }
             }
             SubAtom::Field(v, f) => {
-                let schema = partial.get(v).map(|p| &p.schema).or_else(|| schemas.get(v));
+                let schema = partial.get(v).map(PartialRecordPlan::schema).or_else(|| schemas.get(v).cloned());
                 if let Some(schema) = schema {
-                    if let Some(RecordBranchBinding::Assign { decomposed, .. }) = branch_record_binding(branch, *v, schema, true) {
-                        if let Some(new_val) = decomposed.fields.get(f) {
+                    if let Some(RecordBranchBinding::Assign { decomposed, .. }) =
+                        branch_record_binding(branch, *v, &schema, Some(schemas), true)
+                    {
+                        if let Some(new_val) = decomposed.get_leaf(std::slice::from_ref(f)) {
                             let old = Expr::new(
                                 ExprKind::Field { record: Expr::new(ExprKind::Var(*v), Span::default()), field: f.clone() },
                                 Span::default(),

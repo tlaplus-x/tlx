@@ -116,31 +116,10 @@ impl InterpModel {
                     parts.push(var_layouts.get(v.idx())?.clone());
                 }
                 ExprKind::Record(fs) if !fs.is_empty() => {
-                    // Partial fixed-schema record projection `[f_1 |-> v.f_1, ...]`.
-                    let mut src_var = None;
-                    let mut field_names = Vec::with_capacity(fs.len());
-                    for (fname, fval) in fs {
-                        if let ExprKind::Field { record, field } = &*fval.kind {
-                            if let ExprKind::Var(v) = &*record.kind {
-                                if field == fname && src_var.is_none_or(|prev| prev == *v) {
-                                    src_var = Some(*v);
-                                    field_names.push(tlx_value::Sym::new(fname));
-                                    continue;
-                                }
-                            }
-                        }
-                        src_var = None;
-                        break;
-                    }
-                    if let Some(v) = src_var {
-                        let narrowed = match var_layouts.get(v.idx())? {
-                            tlx_value::ScalarsetLayout::Record(map) => {
-                                let kept = map.iter().filter(|(k, _)| field_names.contains(k)).map(|(k, l)| (*k, l.clone())).collect();
-                                tlx_value::ScalarsetLayout::Record(kept).normalize()
-                            }
-                            other => other.clone(),
-                        };
-                        parts.push(narrowed);
+                    // Partial fixed-schema (possibly nested) record projection
+                    // `[a |-> [live |-> v.a.live], keep |-> v.keep]`.
+                    if let Some((v, tree)) = tlx_sema::optimize::parse_projected_record_view_item(item, var_layouts.len()) {
+                        parts.push(narrow_value_scalarset_layout(var_layouts.get(v.idx())?, &tree));
                     } else if items.len() == var_layouts.len() {
                         parts.push(var_layouts[idx].clone());
                     } else {
@@ -256,6 +235,25 @@ impl InterpModel {
             )
             .is_some();
         ok && retained.len() == nvars
+    }
+}
+
+fn narrow_value_scalarset_layout(
+    lay: &tlx_value::ScalarsetLayout,
+    node: &tlx_sema::optimize::ParsedRecordView,
+) -> tlx_value::ScalarsetLayout {
+    match (lay, node) {
+        (tlx_value::ScalarsetLayout::Record(map), tlx_sema::optimize::ParsedRecordView::Record(entries)) => {
+            let kept = map
+                .iter()
+                .filter_map(|(k, sub)| {
+                    let child = entries.get(k.as_str())?;
+                    Some((*k, narrow_value_scalarset_layout(sub, child)))
+                })
+                .collect();
+            tlx_value::ScalarsetLayout::Record(kept).normalize()
+        }
+        _ => lay.clone(),
     }
 }
 
@@ -416,5 +414,42 @@ Computed == <<a + 1, b, c>>
         let dup_prog = Program::load(&path, &[]).unwrap();
         let dup_model = InterpModel::new(Interp::new(dup_prog, tlx_front::cfg::parse_cfg(dup_cfg).unwrap()).unwrap()).unwrap();
         assert_eq!(dup_model.classify_view(), ViewKind::Custom);
+    }
+
+    #[test]
+    fn view_scalarset_layout_narrows_nested_projected_record_for_int_scalarsets() {
+        let tla = r#"---- MODULE NestedLayout ----
+EXTENDS Naturals
+CONSTANT Node
+VARIABLES active, meta
+Init == active = {} /\ meta = [cfg |-> [owner |-> {}, tag |-> "init"], note |-> 0]
+Next ==
+    \E n \in Node :
+        /\ active' = active \union {n}
+        /\ meta' = [meta EXCEPT !.cfg.owner = @ \union {n}, !.cfg.tag = "step", !.note = 1]
+Inv == active \subseteq Node /\ meta.cfg.owner \subseteq Node
+====
+"#;
+        let cfg = "CONSTANT Node = {1, 2, 3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let mut m = load_model("NestedLayout", tla, cfg);
+        let applied = m.project_state();
+        assert!(applied.is_some(), "expected nested record erasure");
+
+        let int_set = tlx_value::ScalarsetLayout::Set(Box::new(tlx_value::ScalarsetLayout::IntKey));
+        let mut inner =
+            vec![(tlx_value::Sym::new("owner"), int_set.clone()), (tlx_value::Sym::new("tag"), tlx_value::ScalarsetLayout::Plain)];
+        inner.sort_by_key(|(k, _)| *k);
+        let mut outer = vec![
+            (tlx_value::Sym::new("cfg"), tlx_value::ScalarsetLayout::Record(inner.into_boxed_slice())),
+            (tlx_value::Sym::new("note"), tlx_value::ScalarsetLayout::Plain),
+        ];
+        outer.sort_by_key(|(k, _)| *k);
+        let var_layouts = vec![int_set.clone(), tlx_value::ScalarsetLayout::Record(outer.into_boxed_slice())];
+
+        let narrowed = m.view_scalarset_layout(&var_layouts).expect("narrowed view layout");
+        let expected_inner = tlx_value::ScalarsetLayout::Record(vec![(tlx_value::Sym::new("owner"), int_set.clone())].into_boxed_slice());
+        let expected_outer = tlx_value::ScalarsetLayout::Record(vec![(tlx_value::Sym::new("cfg"), expected_inner)].into_boxed_slice());
+        let expected = tlx_value::ScalarsetLayout::Tuple(vec![int_set, expected_outer].into_boxed_slice()).normalize();
+        assert_eq!(narrowed, expected);
     }
 }

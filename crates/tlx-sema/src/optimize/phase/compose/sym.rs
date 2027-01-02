@@ -231,7 +231,7 @@ fn try_certify_sequential_sym_attempt(
 
     // Otherwise check `DerivedState (+ Erasure?) + OrbitQuotient` without `PhaseField`.
     let dp = dp_opt?;
-    let parts = build_composed_view_parts(env.program, Some(dp), erasure_plan.as_ref(), None, env.init.span);
+    let parts = build_composed_view_parts(env.program, Some(dp), erasure_plan.as_ref(), None, env.init.span)?;
     if !expr_alpha_eq(&parts.view, env.installed_view) {
         return None;
     }
@@ -279,7 +279,9 @@ fn find_matching_composed_field<'a>(
         let Some((masked, f_labels)) = a.view_masked_vars(program, initial, ak_opt, ai_opt) else {
             continue;
         };
-        let parts = build_composed_view_parts(program, derived, erasure, Some((&masked, &f_labels)), span);
+        let Some(parts) = build_composed_view_parts(program, derived, erasure, Some((&masked, &f_labels)), span) else {
+            continue;
+        };
         if expr_alpha_eq(&parts.view, installed_view) {
             return Some((a, BTreeMap::new()));
         }

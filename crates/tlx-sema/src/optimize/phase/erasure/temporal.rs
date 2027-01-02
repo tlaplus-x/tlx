@@ -17,6 +17,7 @@ use super::super::{
 use super::emit::{Emitter, ProjectedSlot};
 use super::record_fields::{
     branch_record_binding, extract_var_field_read, is_var_field_read, HiddenSlot, PartialRecordPlan, ReadCoord, RecordBranchBinding,
+    RecordSchema,
 };
 use super::temporal_witness::{
     analyze_fair_sub, find_branch_change_witness, reads_independent_of_hidden, ChangeWitness, LeanWitness, SubAnalysis, SubAtom,
@@ -68,6 +69,7 @@ pub fn unobserved_temporal_projection_with_spec_avoiding(
         next,
         spec,
         avoid_str_keys,
+        1,
         ProofCertKind::ErasedTemporal,
         |expand, const_info, next_norm| {
             let norm_temporal = temporal.try_map(|e| expand.normalize(e).map(|x| simplify_pure_const_with(&x, const_info)))?;
@@ -141,7 +143,7 @@ pub fn unobserved_temporal_projection_with_spec_avoiding(
 fn prune_non_memoryless(
     dead_whole: &[VarId],
     dead_partial: &BTreeMap<VarId, PartialRecordPlan>,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     steps: &[Branch],
     forced_live: &mut BTreeSet<ReadCoord>,
@@ -150,7 +152,7 @@ fn prune_non_memoryless(
     for b in steps {
         let Some((eff_terms, resolved_rhs)) = resolve_branch_scratch(b, dead_whole) else {
             for &v in dead_whole {
-                forced_live.insert(ReadCoord::Whole(v));
+                forced_live.insert(ReadCoord::whole(v));
                 pruned = true;
             }
             return pruned;
@@ -159,29 +161,30 @@ fn prune_non_memoryless(
         for &v in dead_whole {
             if let Some(rhs) = resolved_rhs.get(&v) {
                 if !reads_independent_of_hidden(rhs, dead_whole, dead_partial, schemas, opaque_vars) {
-                    forced_live.insert(ReadCoord::Whole(v));
+                    forced_live.insert(ReadCoord::whole(v));
                     pruned = true;
                 }
             }
         }
         for (&v, plan) in dead_partial {
-            let Some(bind) = branch_record_binding(&eff_branch, v, &plan.schema, true) else {
-                forced_live.insert(ReadCoord::Whole(v));
+            let schema = plan.schema();
+            let Some(bind) = branch_record_binding(&eff_branch, v, &schema, Some(schemas), true) else {
+                forced_live.insert(ReadCoord::whole(v));
                 pruned = true;
                 continue;
             };
             let RecordBranchBinding::Assign { decomposed, .. } = bind else { continue };
-            for f in &plan.dead_fields {
-                let Some(rhs) = decomposed.fields.get(f) else {
-                    forced_live.insert(ReadCoord::Field(v, f.clone()));
+            for path in plan.dead_leaves() {
+                let Some(rhs) = decomposed.get_leaf(&path) else {
+                    forced_live.insert(ReadCoord::path(v, path));
                     pruned = true;
                     continue;
                 };
-                if is_var_field_read(rhs, Some(v), f) {
+                if path.len() == 1 && is_var_field_read(rhs, Some(v), &path[0]) {
                     continue;
                 }
                 if !reads_independent_of_hidden(rhs, dead_whole, dead_partial, schemas, opaque_vars) {
-                    forced_live.insert(ReadCoord::Field(v, f.clone()));
+                    forced_live.insert(ReadCoord::path(v, path));
                     pruned = true;
                 }
             }
@@ -195,7 +198,7 @@ fn prune_fair_sub_violations(
     fairness: &[AnalyzedFair],
     dead_whole: &[VarId],
     dead_partial: &BTreeMap<VarId, PartialRecordPlan>,
-    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    schemas: &BTreeMap<VarId, RecordSchema>,
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     totality: &TotalityChecker<'_>,
     steps: &[Branch],
@@ -221,15 +224,18 @@ fn prune_fair_sub_violations(
             let mut written_coords: Vec<ReadCoord> = Vec::new();
             for &v in dead_whole {
                 if resolved_rhs.contains_key(&v) {
-                    written_coords.push(ReadCoord::Whole(v));
+                    written_coords.push(ReadCoord::whole(v));
                 }
             }
             for (&v, plan) in dead_partial {
-                if let Some(RecordBranchBinding::Assign { decomposed, .. }) = branch_record_binding(&eff_branch, v, &plan.schema, true) {
-                    for f in &plan.dead_fields {
-                        if let Some(rhs) = decomposed.fields.get(f) {
-                            if !is_var_field_read(rhs, Some(v), f) {
-                                written_coords.push(ReadCoord::Field(v, f.clone()));
+                let schema = plan.schema();
+                if let Some(RecordBranchBinding::Assign { decomposed, .. }) =
+                    branch_record_binding(&eff_branch, v, &schema, Some(schemas), true)
+                {
+                    for path in plan.dead_leaves() {
+                        if let Some(rhs) = decomposed.get_leaf(&path) {
+                            if !(path.len() == 1 && is_var_field_read(rhs, Some(v), &path[0])) {
+                                written_coords.push(ReadCoord::path(v, path));
                             }
                         }
                     }

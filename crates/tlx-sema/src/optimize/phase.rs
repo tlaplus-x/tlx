@@ -58,7 +58,10 @@ pub use equiv_sym::{
     subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, ConstOracle, IntLeafCollector, PosStep, RawConst, MAX_CONST_DEPTH,
     MAX_CONST_NODES, MAX_SET_CARD,
 };
-pub use erasure::{unobserved_projection_with_spec_avoiding, unobserved_temporal_projection_with_spec_avoiding};
+pub use erasure::{
+    parse_projected_record_view_item, unobserved_projection_with_spec_avoiding, unobserved_temporal_projection_with_spec_avoiding,
+    ParsedRecordView,
+};
 pub use fresh_alloc_sym::{fresh_alloc_subgroup_symmetry_certificate_with_spec, fresh_alloc_symmetry_certificate_with_spec};
 pub use hir_util::unwrap_tlc_eval;
 pub use history::history_projection_with_spec;

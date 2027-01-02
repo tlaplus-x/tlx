@@ -14,7 +14,8 @@ pub use phase::{
     confluence_subgroup_symmetry_certificate, confluence_symmetry_certificate, derived_projection_with_spec_avoiding,
     fresh_alloc_subgroup_symmetry_certificate_with_spec, fresh_alloc_symmetry_certificate_with_spec, history_projection_with_spec,
     is_closed_expr, match_rec_fold_let, message_count_projection_with_spec, message_count_temporal_projection_with_spec,
-    ordered_projection_with_spec, partial_equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
+    ordered_projection_with_spec, parse_projected_record_view_item,
+    partial_equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
     partial_temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle,
     partial_temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle, phase_projection_with_spec_avoiding,
     phase_projection_with_spec_avoiding_keys, sequence_length_projection_with_spec, sequential_projection_with_spec_avoiding_keys,
@@ -25,11 +26,11 @@ pub use phase::{
     temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
     temporal_symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle, threshold_counter_projection_with_spec,
     unobserved_projection_with_spec_avoiding, unobserved_temporal_projection_with_spec_avoiding, unwrap_tlc_eval, CertifiedSymmetry,
-    CheckSpec, ConfluenceActionInput, ConstOracle, FieldProjection, IntLeafCollector, OrderedHistory, OrderedPlan, OrderedShape, PorCmpOp,
-    PorGuardAtom, PorGuardPred, PorPlan, PorSlotStep, PosStep, ProgressPlan, ProgressTerm, ProofCertKind, ProofCertificate, RawConst,
-    ScalarsetLayout, SequentialProjectionResult, SweepLineFilter, SweepLinePlan, SweepLineSymContext, SymGroup, SymGroupKind,
-    SymNormalizer, SymSubgroup, TemporalFairness, TemporalSpec, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, MAX_CONST_DEPTH,
-    MAX_CONST_NODES, MAX_POR_ACTIONS, MAX_SET_CARD, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
+    CheckSpec, ConfluenceActionInput, ConstOracle, FieldProjection, IntLeafCollector, OrderedHistory, OrderedPlan, OrderedShape,
+    ParsedRecordView, PorCmpOp, PorGuardAtom, PorGuardPred, PorPlan, PorSlotStep, PosStep, ProgressPlan, ProgressTerm, ProofCertKind,
+    ProofCertificate, RawConst, ScalarsetLayout, SequentialProjectionResult, SweepLineFilter, SweepLinePlan, SweepLineSymContext, SymGroup,
+    SymGroupKind, SymNormalizer, SymSubgroup, TemporalFairness, TemporalSpec, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER,
+    MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_POR_ACTIONS, MAX_SET_CARD, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
 };
 mod certify;
 mod emit;

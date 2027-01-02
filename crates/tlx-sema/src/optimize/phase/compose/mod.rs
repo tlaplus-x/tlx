@@ -18,7 +18,11 @@ use super::{
     derived::{analyze_derived, plan_eliminates_compound_slot, rewrite_after_derived, CoreCoord, DerivedPlan},
     domain::{Domain, Domains},
     erasure::{
-        constrained_observations_total, emit::Emitter as ErasureEmitter, plan_erasure_on_branches, rewrite_after_erasure, ErasurePlan,
+        constrained_observations_total,
+        emit::Emitter as ErasureEmitter,
+        plan_erasure_on_branches,
+        record_fields::{build_projected_record_expr, PartialRecordPlan, RecordSchema, RetentionTree, MAX_RECORD_DEPTH},
+        rewrite_after_erasure, ErasurePlan,
     },
     liveness::{
         control_candidates, derive_analysis,
@@ -68,14 +72,15 @@ pub(super) struct ComposedViewParts {
 
 /// Construct ONE composed `VIEW` tuple combining omitted whole variables,
 /// narrowed fixed-schema records (from `DerivedState` and/or `Erasure`), and
-/// `PhaseField`-masked expressions over original `VarId`s.
+/// `PhaseField`-masked expressions over original `VarId`s. Returns `None` if a
+/// `PhaseField` mask collides with a partially-erased nested sub-record.
 pub(super) fn build_composed_view_parts(
     program: &Program,
     derived: Option<&DerivedPlan>,
     erasure: Option<&ErasurePlan>,
     field_masked: Option<(&BTreeMap<VarId, Expr>, &[String])>,
     span: Span,
-) -> ComposedViewParts {
+) -> Option<ComposedViewParts> {
     let mut omitted = BTreeSet::new();
     if let Some(dp) = derived {
         omitted.extend(dp.derived_whole_vars.iter().copied());
@@ -105,36 +110,30 @@ pub(super) fn build_composed_view_parts(
         if omitted.contains(&vid) {
             continue;
         }
-        // Compute surviving record fields if `vid` was partially narrowed by
-        // `DerivedState` and/or `Erasure`.
-        let surviving_fields: Option<BTreeSet<Arc<str>>> = {
-            let from_erasure = erasure.and_then(|ep| ep.partial.get(&vid)).map(|p| p.live_fields.clone());
-            let from_derived = derived
-                .and_then(|dp| dp.partial_records.get(&vid))
-                .map(|(schema, dfs)| schema.iter().filter(|f| !dfs.contains(*f)).cloned().collect::<BTreeSet<_>>());
+        // Compute surviving record retention tree if `vid` was partially
+        // narrowed by `DerivedState` and/or `Erasure`. When both fire on `vid`,
+        // `Erasure` ran on `DerivedState`'s already-narrowed branches, so its
+        // `RetentionTree` already omits both derived top-level fields and any
+        // erased nested leaves.
+        let surviving_tree: Option<RetentionTree> = {
+            let from_erasure = erasure.and_then(|ep| ep.partial.get(&vid)).map(|p| p.tree.clone());
+            let from_derived = derived.and_then(|dp| dp.partial_records.get(&vid)).map(|(schema, dfs)| {
+                RetentionTree::Record(schema.iter().map(|f| (f.clone(), RetentionTree::Leaf { live: !dfs.contains(f) })).collect())
+            });
             match (from_derived, from_erasure) {
-                (_, Some(ef)) => Some(ef),
-                (Some(df), None) => Some(df),
+                (_, Some(et)) => Some(et),
+                (Some(dt), None) => Some(dt),
                 (None, None) => None,
             }
         };
 
         let item = if let Some(masked) = field_masked.and_then(|(m, _)| m.get(&vid)) {
-            let expr = if let Some(live_fs) = surviving_fields {
-                narrow_masked_record_base(vid, masked, &live_fs, var.span)
-            } else {
-                masked.clone()
-            };
+            let expr =
+                if let Some(tree) = &surviving_tree { narrow_masked_record_base(vid, masked, tree, var.span)? } else { masked.clone() };
             masked_by_var.insert(vid, expr.clone());
             expr
-        } else if let Some(live_fs) = surviving_fields {
-            let entries = live_fs
-                .iter()
-                .map(|f| {
-                    (f.clone(), Expr::new(ExprKind::Field { record: Expr::new(ExprKind::Var(vid), var.span), field: f.clone() }, var.span))
-                })
-                .collect();
-            Expr::new(ExprKind::Record(entries), var.span)
+        } else if let Some(tree) = &surviving_tree {
+            build_projected_record_expr(vid, &[], tree, var.span)
         } else {
             Expr::new(ExprKind::Var(vid), var.span)
         };
@@ -144,31 +143,36 @@ pub(super) fn build_composed_view_parts(
         items.push(item);
     }
 
-    ComposedViewParts { view: Expr::new(ExprKind::Tuple(items), span), fields, retained_order, expected_by_var, masked_by_var }
+    Some(ComposedViewParts { view: Expr::new(ExprKind::Tuple(items), span), fields, retained_order, expected_by_var, masked_by_var })
 }
 
-fn narrow_masked_record_base(vid: VarId, masked: &Expr, live_fields: &BTreeSet<Arc<str>>, span: Span) -> Expr {
+fn narrow_masked_record_base(vid: VarId, masked: &Expr, tree: &RetentionTree, span: Span) -> Option<Expr> {
+    let RetentionTree::Record(children) = tree else {
+        return (!tree.has_dead()).then(|| masked.clone());
+    };
     if let ExprKind::Except { base, updates } = &*masked.kind {
         if matches!(&*base.kind, ExprKind::Var(u) if *u == vid) {
             let mut upd_map: BTreeMap<Arc<str>, Expr> = BTreeMap::new();
             for (path, rhs) in updates {
-                if let [ExceptKey::Field(f)] = path.as_slice() {
-                    upd_map.insert(f.clone(), rhs.clone());
+                let [ExceptKey::Field(f)] = path.as_slice() else { return None };
+                if children.get(f).is_some_and(RetentionTree::has_dead) {
+                    return None;
                 }
+                upd_map.insert(f.clone(), rhs.clone());
             }
-            let entries = live_fields
+            let entries = children
                 .iter()
-                .map(|f| {
-                    let val = upd_map.get(f).cloned().unwrap_or_else(|| {
-                        Expr::new(ExprKind::Field { record: Expr::new(ExprKind::Var(vid), span), field: f.clone() }, span)
-                    });
+                .filter(|(_, child)| child.has_live())
+                .map(|(f, child)| {
+                    let val =
+                        upd_map.get(f).cloned().unwrap_or_else(|| build_projected_record_expr(vid, std::slice::from_ref(f), child, span));
                     (f.clone(), val)
                 })
                 .collect();
-            return Expr::new(ExprKind::Record(entries), span);
+            return Some(Expr::new(ExprKind::Record(entries), span));
         }
     }
-    masked.clone()
+    None
 }
 
 pub(super) fn remap_bound_pos(orig_terms: &[Expr], dropped_vars: &BTreeSet<VarId>, old_pos: &[usize]) -> Vec<usize> {
@@ -278,8 +282,8 @@ fn find_best_field_stage(
 
 fn downstream_slot_count(ep: Option<&ErasurePlan>, field: Option<&FieldStageResult>) -> usize {
     let e_count = ep.map_or(0, |p| {
-        p.omitted_whole.iter().map(|v| p.schemas.get(v).map_or(1, BTreeSet::len)).sum::<usize>()
-            + p.partial.values().map(|r| r.dead_fields.len()).sum::<usize>()
+        p.omitted_whole.iter().map(|v| p.schemas.get(v).map_or(1, RecordSchema::leaf_count)).sum::<usize>()
+            + p.partial.values().map(PartialRecordPlan::dead_leaf_count).sum::<usize>()
     });
     let f_count = field.map_or(0, |(_, _, labels)| labels.len());
     e_count + f_count
@@ -364,6 +368,7 @@ pub(super) fn run_erasure_stage(
         &state.excluded,
         opaque_vars,
         tot,
+        MAX_RECORD_DEPTH,
         |_, _, _, _, _, _, _| Some(false),
     ) else {
         return (None, state.clone());
@@ -409,6 +414,13 @@ fn run_erasure_and_field_stages(
 ) -> (Option<ErasurePlan>, Option<FieldStageResult>) {
     let (erasure_plan, state2) =
         run_erasure_stage(program, state, const_info, opaque_vars, base_totality, derived_plan.is_some(), avoid_keys, init_span, next_span);
+    // Downstream `PhaseField` composition wraps a flat `ErasureRule.Model`
+    // product and does not bridge partial fixed-record splits; skip chaining
+    // `PhaseField` when `Erasure` carries partial record splits so certified
+    // `RecordModel` erasure (or `DerivedState -> Erasure`) installs cleanly.
+    if erasure_plan.as_ref().is_some_and(|ep| !ep.partial.is_empty()) {
+        return (erasure_plan, None);
+    }
     let spec2 = state2.spec.as_spec();
     let avoid_k_opt = (!avoid_keys.is_empty()).then_some(avoid_keys);
     let avoid_i_opt = (!avoid_ints.is_empty()).then_some(avoid_ints);
@@ -466,8 +478,7 @@ fn resolve_derived_stage_retention(
     let empty_view = active_count > 1 && {
         let field_view_ref = field_res.as_ref().map(|(_, m, ls)| (m, ls.as_slice()));
         build_composed_view_parts(program, derived_plan.as_ref(), erasure_plan.as_ref(), field_view_ref, init_span)
-            .retained_order
-            .is_empty()
+            .is_none_or(|p| p.retained_order.is_empty())
     };
     let run_fallback = || {
         run_erasure_and_field_stages(
@@ -622,7 +633,7 @@ pub fn sequential_projection_with_spec_avoiding_keys(
     }
 
     let field_view_ref = field_res.as_ref().map(|(_, m, ls)| (m, ls.as_slice()));
-    let parts = build_composed_view_parts(program, derived_plan.as_ref(), erasure_plan.as_ref(), field_view_ref, init.span);
+    let parts = build_composed_view_parts(program, derived_plan.as_ref(), erasure_plan.as_ref(), field_view_ref, init.span)?;
     if parts.retained_order.is_empty() {
         return None;
     }

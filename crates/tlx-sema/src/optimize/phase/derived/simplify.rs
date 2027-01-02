@@ -709,15 +709,17 @@ fn rewrite_derived_branch(
                 if args.len() == 2 && variable(&args[0], primed).is_some_and(|v| plan.partial_records.contains_key(&v)) =>
             {
                 let v = variable(&args[0], primed)?;
-                let (schema, derived_fs) = &plan.partial_records[&v];
-                let dec = decompose_exact_record(&args[1], schema, primed.then_some(v))?;
+                let (field_names, derived_fs) = &plan.partial_records[&v];
+                let schema = plan.schemas.get(&v)?;
+                let dec = decompose_exact_record(&args[1], schema, primed.then_some(&plan.schemas))?;
                 if !dec.shadowed.is_empty() {
                     return None;
                 }
                 let mut live_entries = Vec::new();
-                for f in schema {
+                for f in field_names {
                     if !derived_fs.contains(f) {
-                        live_entries.push((f.clone(), subst.subst_expr(&dec.fields[f], nmap.as_ref(), &bnd_domains)?));
+                        let leaf_rhs = dec.get_leaf(std::slice::from_ref(f))?;
+                        live_entries.push((f.clone(), subst.subst_expr(leaf_rhs, nmap.as_ref(), &bnd_domains)?));
                     }
                 }
                 let lhs = if primed {

@@ -711,7 +711,9 @@ queue.
 
 `-recover DIR` takes DIR as the metadir (taking its lock first and deleting `.spill` files of the killed
 process), checks the identity and refuses with a list of what differs (exit 255): the identity contains the
-execution tier, checksums of all module files and the cfg, the deadlock option and `-seed`, and a build id
+execution tier, checksums of all module files and the cfg, the deadlock option and `-seed`, the active
+symmetry group and automatic projection plan (stage rule names and projected/omitted coordinate lists,
+rejecting incompatible restored projection plans), and a build id
 containing a hash of the executable, so only the same tlx binary can recover. Missing files and size
 mismatches are refused on open; checksum mismatches stop at the read with `Outcome::Io`; in both cases the
 checkpoint is kept (`DirHold::keep`).

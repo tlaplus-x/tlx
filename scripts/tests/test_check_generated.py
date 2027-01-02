@@ -462,6 +462,68 @@ class LeanConcurrency(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 checker.plan_certificate("fake-lean", p_missing, negative=True, run_positive=False)
 
+    def test_erased_equiv_key_atom_fallback_targets_retained_live_origin_key(self):
+        preamble = "\n".join(dict.fromkeys(rule[0] for rule in checker.MUTATION_RULES["GeneratedErasedEquivSymmetry"])) + "\n"
+        gen_body = "\n".join([
+            "namespace TlxOptimization.GeneratedErasedEquivSymmetry",
+            "abbrev PartialCount : Nat := 1",
+            "def partialSchema (r : Fin PartialCount) : RecordSchema :=",
+            '  match r.val with',
+            '  | 0 => RecordSchema.record [("cfg", RecordSchema.record [("seen", RecordSchema.leaf true)]), ("note", RecordSchema.leaf false)]',
+            '  | _ => RecordSchema.leaf true',
+            "def liveOrigin (i : Fin LiveLeafCount) : Fin PartialCount × FieldPath :=",
+            '  match i.val with',
+            '  | 0 => (⟨0, by decide⟩, ["cfg", "seen"])',
+            '  | _ => (⟨0, by decide⟩, [])',
+            "def deadSlot (r : Fin PartialCount) (p : FieldPath) : Option (Fin HiddenCount) :=",
+            '  match r.val, p with',
+            '  | 0, ["note"] => some ⟨0, by decide⟩',
+            '  | _, _ => none',
+            "def partialVar (r : Fin PartialCount) : VarId := ⟨2, by decide⟩",
+            "def keyAtom (k : String) : Nat :=",
+            "  match k with",
+            '  | "idle" => 0',
+            '  | "cfg" => 1',
+            '  | "seen" => 2',
+            '  | "busy" => 3',
+            "  | _ => 4",
+            "def validatedInitShadowed : List ShadowedObl := []",
+            "def validatedStepShadowed : List ShadowedObl := [⟨0, 5, 6⟩]",
+            "def initBranchObls (b : Fin initBranches.length) : List ShadowedObl :=\n  match b.val with\n  | 0 => []\n  | _ => []",
+            "def stepBranchObls (b : Fin stepBranches.length) : List ShadowedObl :=\n  match b.val with\n  | 0 => [⟨0, 5, 6⟩]\n  | _ => []",
+            "def after := (model sem).reduced",
+            "end TlxOptimization.GeneratedErasedEquivSymmetry",
+        ]) + "\n"
+        with TemporaryDirectory() as tmp:
+            cert_path = Path(tmp) / "NoSharedParent.lean"
+            cert_path.write_text(preamble + gen_body)
+            _, _, _, muts = checker.plan_certificate("fake-lean", cert_path, negative=True, run_positive=False)
+            ka_muts = [m for m in muts if m[1] == "corrupted keyAtom binding against EquivRule branches"]
+            self.assertEqual(len(ka_muts), 1)
+            mutated = (ka_muts[0][2] or "") + ka_muts[0][0]
+            self.assertIn('  | "idle" => 0', mutated)
+            self.assertIn('  | "cfg" => 10000', mutated)
+            self.assertNotIn('  | "cfg" => 1\n', mutated)
+
+            # Shadowed-obligation mutations must delete an expected entry and substitute a
+            # foreign-guard term without touching any `some` wrapper.
+            del_muts = [m for m in muts if m[1] == "deleted expected shadowed step obligation entry"]
+            self.assertEqual(len(del_muts), 1)
+            del_src = (del_muts[0][2] or "") + del_muts[0][0]
+            self.assertIn("def validatedStepShadowed : List ShadowedObl := [⟨0, 5, 6⟩]", del_src)
+            self.assertIn("  | 0 => []\n  | _ => []\ndef after", del_src)
+            sub_muts = [m for m in muts if m[1] == "substituted shadowed step obligation from another guard"]
+            self.assertEqual(len(sub_muts), 1)
+            sub_src = (sub_muts[0][2] or "") + sub_muts[0][0]
+            self.assertIn("def validatedStepShadowed : List ShadowedObl := [⟨0, 6, 7⟩]", sub_src)
+            self.assertIn("  | 0 => [⟨0, 6, 7⟩]", sub_src)
+
+            # Missing retained liveOrigin keys in keyAtom must fail loudly rather than mutating `"idle"`.
+            bad_path = Path(tmp) / "MissingKeyAtom.lean"
+            bad_path.write_text((preamble + gen_body).replace('  | "cfg" => 1\n', "").replace('  | "seen" => 2\n', ""))
+            with self.assertRaises(RuntimeError):
+                checker.plan_certificate("fake-lean", bad_path, negative=True, run_positive=False)
+
 
 if __name__ == "__main__":
     unittest.main()

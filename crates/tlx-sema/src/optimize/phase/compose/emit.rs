@@ -7,17 +7,27 @@ use std::fmt::Write;
 
 use crate::{
     hir::{DefId, VarId},
+    optimize::lean::literal,
     Program,
 };
 
 use super::super::{
-    cert::CONSTRAINED_AXIOMS, derived::DerivedPlan, erasure::ErasurePlan, liveness::lean::PreparedFieldStage, Branch, CheckSpec, OpenCert,
+    cert::CONSTRAINED_AXIOMS,
+    derived::DerivedPlan,
+    erasure::{
+        emit::{
+            write_record_branch_and_model, write_record_schema_tables, Emitter as ErasureEmitter, RecordModelEmitConfig,
+            RECORD_MODEL_SCHEMA_AXIOMS,
+        },
+        ErasurePlan,
+    },
+    liveness::lean::PreparedFieldStage,
+    Branch, CheckSpec, OpenCert,
 };
 use super::bridge::{
-    prepare_erasure_stage, prepare_erasure_stage_with_obs, write_cert_footer, write_derived_frame_cond, write_derived_model_body,
-    write_derived_stage_namespace, write_erasure_as_top_level, write_erasure_atom_defs, write_erasure_downstream_bridge,
-    write_erasure_seed_and_update, write_framed_field_model, DerivedModelSpec, ErasureBridgeSpec, PreparedErasureObs, PreparedErasureStage,
-    FIELD_INIT_IFF_CURRIED, FIELD_INIT_IFF_PROD,
+    prepare_erasure_stage, write_cert_footer, write_derived_frame_cond_ty, write_derived_model_body, write_derived_stage_namespace,
+    write_erasure_as_top_level, write_erasure_atom_defs, write_erasure_downstream_bridge, write_framed_field_model, DerivedModelSpec,
+    ErasureBridgeSpec, FIELD_INIT_IFF_CURRIED, FIELD_INIT_IFF_PROD,
 };
 
 const SEQ_PROJ_PREAMBLE: &str = "\
@@ -135,55 +145,34 @@ pub(super) fn emit_derived_composed(
     }
 }
 
-fn write_standalone_erasure_for_derived(
-    out: &mut String,
-    erasure: &PreparedErasureStage,
-    obs: &PreparedErasureObs,
-    params: &str,
-    frame_clause: &str,
-    constrained: bool,
-) {
-    writeln!(out, "def erasureInitial {params} (c : C) (choice : Fin DerivedStage.InitCount × W) : Prop :=\n  match choice.1.val with")
-        .unwrap();
-    for (i, g) in erasure.init_guards.iter().enumerate() {
-        writeln!(out, "  | {i} => {g}").unwrap();
-    }
-    out.push_str("  | _ => False\n");
-    writeln!(out, "def erasureStep {params} (c d : C) (choice : Fin DerivedStage.StepCount × W) : Prop :=\n  (match choice.1.val with")
-        .unwrap();
-    for (i, g) in erasure.step_guards.iter().enumerate() {
-        writeln!(out, "  | {i} => {g}").unwrap();
-    }
-    writeln!(out, "  | _ => False){frame_clause}").unwrap();
-    write_erasure_seed_and_update(out, erasure, params, "C", "Fin DerivedStage.InitCount × W", "Fin DerivedStage.StepCount × W", None);
-
-    let join_conj = |xs: &[String]| if xs.is_empty() { "True".to_string() } else { xs.join(" ∧ ") };
-    writeln!(out, "def erasureObserve {params} (c : C) : Prop := {}", join_conj(&obs.obs)).unwrap();
-    if constrained {
-        writeln!(out, "def erasureInitObserve {params} (c : C) : Prop := {}", join_conj(&obs.init_obs)).unwrap();
-        writeln!(out, "def erasureConstraint {params} (c : C) : Prop := {}", join_conj(&obs.constraints)).unwrap();
-        writeln!(out, "def erasureActionConstraint {params} (c d : C) : Prop := {}", join_conj(&obs.action_constraints)).unwrap();
-        writeln!(out, "def erasureActionObserve {params} (c d : C) : Prop := {}", join_conj(&obs.action_obs)).unwrap();
-    }
-
-    out.push_str(
-        "abbrev EChoice (W : Type) := (Fin DerivedStage.InitCount × W) ⊕ (Fin DerivedStage.StepCount × W)\n\
-         def erasureModel : ErasureRule.Model C (Fin HiddenCount → V) (EChoice W) where\n\
-         \x20 initial := fun c ch => match ch with | .inl w => erasureInitial sem c w | .inr _ => False\n\
-         \x20 seed := fun c ch => match ch with | .inl w => erasureSeed sem c w | .inr _ => fun _ => sem.boolean false\n\
-         \x20 step := fun c d ch => match ch with | .inl _ => False | .inr w => erasureStep sem c d w\n\
-         \x20 update := fun c d ch h => match ch with | .inl _ => h | .inr w => erasureUpdate sem c d w h\n\
-         \x20 observe := erasureObserve sem\n",
-    );
-    if constrained {
-        out.push_str(
-            "  initObserve := erasureInitObserve sem\n\
-             \x20 constraint := erasureConstraint sem\n\
-             \x20 actionConstraint := erasureActionConstraint sem\n\
-             \x20 actionObserve := erasureActionObserve sem\n",
-        );
-    }
-}
+const DERIVED_RECORD_ERASURE_DECLS: &str = "\
+theorem schema_invariant {s : RawState C V PartialCount WholeHidden}
+    (hr : Reachable (erasureModel sem).rawConcrete s) : (erasureModel sem).schemaValid s :=
+  (erasureModel sem).schema_invariant hr
+theorem project_reconstruct {k : KeyC C V} (hk : (erasureModel sem).keyValid k) (h : Fin HiddenCount → V) :
+    (erasureModel sem).projectRaw ((erasureModel sem).mkRaw k h) = k :=
+  (erasureModel sem).project_reconstruct hk h
+theorem reconstruct_project_valid (s : (erasureModel sem).ValidState) :
+    (erasureModel sem).reconstructRecs ((erasureModel sem).project s).projRecs ((erasureModel sem).extractHidden s.val) = s.val.recs :=
+  (erasureModel sem).reconstruct_project_valid s
+theorem extract_reconstruct {k : KeyC C V} (hk : (erasureModel sem).keyValid k) (h : Fin HiddenCount → V) :
+    (erasureModel sem).extractHidden ((erasureModel sem).mkRaw k h) = h :=
+  (erasureModel sem).extract_reconstruct hk h
+theorem live_sibling_reads_original (s : (erasureModel sem).ValidState) :
+    (erasureModel sem).readLive ((erasureModel sem).project s).projRecs = (erasureModel sem).readLive s.val.recs :=
+  (erasureModel sem).live_sibling_reads_original s
+theorem domain_preserved (s : (erasureModel sem).ValidState) (r : Fin PartialCount) (p : FieldPath) :
+    (s.val.recs r).domAt p = (partialSchema r).keysAt p :=
+  (erasureModel sem).domain_preserved s r p
+theorem shadowed_init_defined (s : (erasureModel sem).ValidState) (w : Fin DerivedStage.InitCount × W)
+    (hi : erasureInitial sem ((erasureModel sem).project s) ((erasureModel sem).readLive s.val.recs) w) :
+    allDefined ((erasureModel sem).initShadowed ((erasureModel sem).project s) ((erasureModel sem).readLive s.val.recs) (.inl w)) :=
+  (erasureModel sem).shadowed_init_defined s (.inl w) hi
+theorem shadowed_step_defined (s t : (erasureModel sem).ValidState) (w : Fin DerivedStage.StepCount × W)
+    (hs : erasureStep sem ((erasureModel sem).project s) ((erasureModel sem).project t) ((erasureModel sem).readLive s.val.recs) ((erasureModel sem).readLive t.val.recs) w) :
+    allDefined ((erasureModel sem).stepShadowed ((erasureModel sem).project s) ((erasureModel sem).project t) ((erasureModel sem).readLive s.val.recs) ((erasureModel sem).readLive t.val.recs) (.inr w) ((erasureModel sem).extractHidden s.val)) :=
+  (erasureModel sem).shadowed_step_defined s t (.inr w) hs
+";
 
 #[allow(clippy::too_many_arguments)]
 fn emit_derived_erasure(
@@ -196,7 +185,8 @@ fn emit_derived_erasure(
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     constrained: bool,
 ) -> Option<OpenCert> {
-    let (erasure, obs) = prepare_erasure_stage_with_obs(program, eplan, e_init, e_steps, e_spec, opaque_vars)?;
+    let mut emitter = ErasureEmitter::new(program, &eplan.omitted_whole, &eplan.partial, &eplan.schemas, opaque_vars);
+    let prep = emitter.prepare_record_erasure(e_init, e_steps, e_spec)?;
     let has_deps = !derived_plan.core_coords.is_empty() || !derived_plan.kmap_vars.is_empty();
 
     let mut out = String::from(include_str!("../../PipelineCertificate.lean"));
@@ -209,52 +199,84 @@ fn emit_derived_erasure(
 
     let step_map: Vec<usize> = (0..e_steps.len()).collect();
     let step_pfx = write_derived_stage_namespace(&mut out, program, derived_plan, e_init.len(), e_steps.len(), &step_map);
-    write_erasure_atom_defs(&mut out, &erasure);
+    write_record_schema_tables(&mut out, &prep.partial_vars, &prep.partial_idx, &prep.live_leaves, prep.whole_hidden, &prep.slots);
+    for (i, atom) in prep.atoms.iter().enumerate() {
+        writeln!(out, "def erasureAtom{i}HIR : String := {}", literal(atom)).unwrap();
+    }
     out.push_str(
-        "structure Semantics (C K V W : Type) where\n\
+        "abbrev KeyC (C V : Type) := KeyState C V PartialCount\n\
+         abbrev LiveVec (V : Type) := Fin LiveLeafCount → Option V\n\
+         structure Semantics (C K V W : Type) where\n\
          \x20 defaultVal : V\n\
          \x20 actor : Fin DerivedStage.StepCount → W → K\n\
          \x20 evalScalar : Fin DerivedStage.SCount → (Fin DerivedStage.CoreCount → V) → (Fin DerivedStage.KMapCount → K → V) → V\n\
          \x20 evalMap : Fin DerivedStage.MCount → (Fin DerivedStage.CoreCount → V) → (Fin DerivedStage.KMapCount → K → V) → K → V\n\
-         \x20 test : Nat → C → C → W → Prop\n\
-         \x20 value : Nat → C → V\n\
-         \x20 initExpr : Nat → C → W → V\n\
-         \x20 updateExpr : Nat → C → C → W → (Fin HiddenCount → V) → V\n\
-         \x20 observe : Nat → C → Prop\n",
+         \x20 test : Nat → KeyC C V → KeyC C V → LiveVec V → LiveVec V → W → Prop\n\
+         \x20 value : Nat → KeyC C V → LiveVec V → V\n\
+         \x20 initExpr : Nat → KeyC C V → LiveVec V → W → V\n\
+         \x20 updateExpr : Nat → KeyC C V → KeyC C V → LiveVec V → LiveVec V → W → (Fin HiddenCount → V) → V\n\
+         \x20 shadowedInit : Nat → Nat → KeyC C V → LiveVec V → W → V\n\
+         \x20 shadowedStep : Nat → Nat → KeyC C V → KeyC C V → LiveVec V → LiveVec V → W → (Fin HiddenCount → V) → V\n\
+         \x20 observe : Nat → KeyC C V → LiveVec V → Prop\n",
     );
     if constrained {
-        out.push_str("  actionObserve : Nat → C → C → Prop\n");
+        out.push_str("  actionObserve : Nat → KeyC C V → KeyC C V → LiveVec V → LiveVec V → Prop\n");
     }
     if has_deps {
-        out.push_str("  readScalar : C → Fin DerivedStage.CoreCount → V\n  readKMap : C → Fin DerivedStage.KMapCount → K → V\n");
+        out.push_str(
+            "  readScalar : KeyC C V → Fin DerivedStage.CoreCount → V\n\
+             \x20 readKMap : KeyC C V → Fin DerivedStage.KMapCount → K → V\n",
+        );
     }
     out.push_str("  number : Int → V\n  string : String → V\n  boolean : Bool → V\n");
 
     let params = "{C K V W : Type} (sem : Semantics C K V W)";
     writeln!(out, "variable {params}").unwrap();
     let frame_clause = if has_deps {
-        write_derived_frame_cond(&mut out, step_pfx);
+        write_derived_frame_cond_ty(&mut out, step_pfx, "KeyC C V");
         " ∧ derivedFrameCond sem choice.1 c d choice.2"
     } else {
         ""
     };
-    write_standalone_erasure_for_derived(&mut out, &erasure, &obs, params, frame_clause, constrained);
+    write_record_branch_and_model(
+        &mut out,
+        &prep,
+        &RecordModelEmitConfig {
+            params,
+            init_count_ty: "DerivedStage.InitCount",
+            step_count_ty: "DerivedStage.StepCount",
+            emit_branch_counts: false,
+            choice_ty: "EChoice",
+            init_fn: "erasureInitial",
+            seed_fn: "erasureSeed",
+            step_fn: "erasureStep",
+            update_fn: "erasureUpdate",
+            observe_fn: "erasureObserve",
+            init_observe_fn: "erasureInitObserve",
+            constraint_fn: "erasureConstraint",
+            action_constraint_fn: "erasureActionConstraint",
+            action_observe_fn: "erasureActionObserve",
+            model_name: "erasureModel",
+            step_frame_clause: frame_clause,
+            constrained,
+        },
+    );
 
     let frame_from_step = if has_deps { "hs.2" } else { "⟨fun idx _ => Fin.elim0 idx, fun idx _ _ _ => Fin.elim0 idx⟩" };
     write_derived_model_body(
         &mut out,
         &DerivedModelSpec {
             step_pfx,
-            core_state_ty: "C × (Fin HiddenCount → V)",
+            core_state_ty: "(erasureModel sem).ValidState",
             key_ty: "K",
             val_ty: "V",
             witness_ty: "W",
             default_val: "sem.defaultVal",
-            read_scalar: if has_deps { "fun s idx => sem.readScalar s.1 idx" } else { "fun _ idx => Fin.elim0 idx" },
-            read_kmap: if has_deps { "fun s idx k => sem.readKMap s.1 idx k" } else { "fun _ idx _ => Fin.elim0 idx" },
+            read_scalar: if has_deps { "fun s idx => sem.readScalar ((erasureModel sem).project s) idx" } else { "fun _ idx => Fin.elim0 idx" },
+            read_kmap: if has_deps { "fun s idx k => sem.readKMap ((erasureModel sem).project s) idx k" } else { "fun _ idx _ => Fin.elim0 idx" },
             actor: "sem.actor",
-            core_init_expr: "erasureInitial sem c.1 (ib, w) ∧ c.2 = erasureSeed sem c.1 (ib, w)",
-            core_step_expr: "erasureStep sem c.1 d.1 (sb, w) ∧ d.2 = erasureUpdate sem c.1 d.1 (sb, w) c.2",
+            core_init_expr: "(erasureModel sem).keyValid ((erasureModel sem).project c) ∧ erasureInitial sem ((erasureModel sem).project c) ((erasureModel sem).readLive c.val.recs) (ib, w) ∧ allDefined ((erasureModel sem).initShadowed ((erasureModel sem).project c) ((erasureModel sem).readLive c.val.recs) (.inl (ib, w))) ∧ c.val = (erasureModel sem).mkRaw ((erasureModel sem).project c) (erasureSeed sem ((erasureModel sem).project c) ((erasureModel sem).readLive c.val.recs) (ib, w))",
+            core_step_expr: "(erasureModel sem).keyValid ((erasureModel sem).project c) ∧ (erasureModel sem).keyValid ((erasureModel sem).project d) ∧ erasureStep sem ((erasureModel sem).project c) ((erasureModel sem).project d) ((erasureModel sem).readLive c.val.recs) ((erasureModel sem).readLive d.val.recs) (sb, w) ∧ allDefined ((erasureModel sem).stepShadowed ((erasureModel sem).project c) ((erasureModel sem).project d) ((erasureModel sem).readLive c.val.recs) ((erasureModel sem).readLive d.val.recs) (.inr (sb, w)) ((erasureModel sem).extractHidden c.val)) ∧ d.val = (erasureModel sem).mkRaw ((erasureModel sem).project d) (erasureUpdate sem ((erasureModel sem).project c) ((erasureModel sem).project d) ((erasureModel sem).readLive c.val.recs) ((erasureModel sem).readLive d.val.recs) (sb, w) ((erasureModel sem).extractHidden c.val))",
             downstream_sys: "(erasureModel sem).concrete",
             downstream_after: "(erasureModel sem).reduced",
             downstream_proj: "(erasureModel sem).project",
@@ -262,15 +284,18 @@ fn emit_derived_erasure(
             downstream_csys: "(erasureModel sem).constrainedConcrete",
             downstream_cafter: "(erasureModel sem).constrainedReduced",
             downstream_ccert: "(erasureModel sem).constrained_certificate",
-            init_iff_proof: "fun _ => ⟨fun ⟨ib, w, hi, hs⟩ => ⟨Sum.inl (ib, w), hi, hs⟩, fun ⟨(ch : _ ⊕ _), hi, hs⟩ => match ch with | Sum.inl (ib, w) => ⟨ib, w, hi, hs⟩ | Sum.inr _ => False.elim hi⟩",
-            step_iff_proof: &format!("fun _ _ => ⟨fun ⟨sb, w, ⟨hs, hu⟩, _⟩ => ⟨Sum.inr (sb, w), hs, hu⟩, fun ⟨(ch : _ ⊕ _), hs, hu⟩ => match ch with | Sum.inl _ => False.elim hs | Sum.inr (sb, w) => ⟨sb, w, ⟨hs, hu⟩, {frame_from_step}⟩⟩"),
+            init_iff_proof: "fun _ => ⟨fun ⟨ib, w, hk, hi, hsh, heq⟩ => ⟨Sum.inl (ib, w), hk, hi, hsh, heq⟩, fun ⟨(ch : _ ⊕ _), hk, hi, hsh, heq⟩ => match ch with | Sum.inl (ib, w) => ⟨ib, w, hk, hi, hsh, heq⟩ | Sum.inr _ => False.elim hi⟩",
+            step_iff_proof: &format!("fun _ _ => ⟨fun ⟨sb, w, ⟨hks, hkt, hs, hsh, heq⟩, _⟩ => ⟨Sum.inr (sb, w), hks, hkt, hs, hsh, heq⟩, fun ⟨(ch : _ ⊕ _), hks, hkt, hs, hsh, heq⟩ => match ch with | Sum.inl _ => False.elim hs | Sum.inr (sb, w) => ⟨sb, w, ⟨hks, hkt, hs, hsh, heq⟩, {frame_from_step}⟩⟩"),
             constrained,
         },
     );
-    let mut decls = String::new();
+    let mut decls = String::from(DERIVED_RECORD_ERASURE_DECLS);
     write_cert_footer(&mut decls, "(derivedModel sem).DState", constrained, true);
-    let axioms: &[&str] = if constrained { &CONSTRAINED_AXIOMS } else { &[] };
-    Some(OpenCert::derived(out, &decls, axioms, "GeneratedSequentialProjection", constrained))
+    let mut axioms: Vec<&str> = RECORD_MODEL_SCHEMA_AXIOMS.to_vec();
+    if constrained {
+        axioms.extend_from_slice(&CONSTRAINED_AXIOMS);
+    }
+    Some(OpenCert::derived(out, &decls, &axioms, "GeneratedSequentialProjection", constrained))
 }
 
 fn emit_derived_field(program: &Program, derived_plan: &DerivedPlan, field: &PreparedFieldStage, constrained: bool) -> Option<OpenCert> {

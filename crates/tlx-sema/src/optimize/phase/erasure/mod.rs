@@ -7,6 +7,7 @@ pub(in crate::optimize::phase) mod record_fields;
 mod temporal;
 mod temporal_witness;
 
+pub use record_fields::{parse_projected_record_view_item, ParsedRecordView};
 pub use temporal::unobserved_temporal_projection_with_spec_avoiding;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -24,8 +25,8 @@ use super::{
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
 use emit::Emitter;
 use record_fields::{
-    branch_record_binding, discover_fixed_record_schemas, extract_var_field_read, FieldLivenessGraph, PartialRecordPlan, ReadCoord,
-    RecordBranchBinding,
+    branch_record_binding, build_projected_record_expr, discover_fixed_record_schemas_with_depth, extract_var_field_path,
+    format_field_path, FieldLivenessGraph, PartialRecordPlan, ReadCoord, RecordBranchBinding, RecordSchema, MAX_RECORD_DEPTH,
 };
 
 /// Single deterministic binding of an omitted variable on one normalized branch.
@@ -302,7 +303,7 @@ pub(in crate::optimize::phase) fn discharge_inductive_type_conjuncts(
 pub(in crate::optimize::phase) struct ErasurePlan {
     pub(in crate::optimize::phase) omitted_whole: Vec<VarId>,
     pub(in crate::optimize::phase) partial: BTreeMap<VarId, PartialRecordPlan>,
-    pub(in crate::optimize::phase) schemas: BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    pub(in crate::optimize::phase) schemas: BTreeMap<VarId, RecordSchema>,
     pub(in crate::optimize::phase) discharged_invs: Vec<Expr>,
 }
 
@@ -313,8 +314,9 @@ impl ErasurePlan {
             fields.push(program.vars[v.idx()].name.to_string());
         }
         for (&v, plan) in &self.partial {
-            for f in &plan.dead_fields {
-                fields.push(format!("{}.{f}", program.vars[v.idx()].name));
+            let vname = &program.vars[v.idx()].name;
+            for path in plan.dead_leaves() {
+                fields.push(format_field_path(vname, &path));
             }
         }
         fields
@@ -335,13 +337,14 @@ pub(in crate::optimize::phase) fn plan_erasure_on_branches<Prune>(
     excluded_vars: &BTreeSet<VarId>,
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     totality: &TotalityChecker<'_>,
+    max_record_depth: usize,
     mut extra_prune: Prune,
 ) -> Option<ErasurePlan>
 where
     Prune: FnMut(
         &[VarId],
         &BTreeMap<VarId, PartialRecordPlan>,
-        &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+        &BTreeMap<VarId, RecordSchema>,
         &HashMap<DefId, Option<BTreeSet<VarId>>>,
         &TotalityChecker<'_>,
         &[Branch],
@@ -354,10 +357,17 @@ where
     let discharged_invs = discharge_inductive_type_conjuncts(totality, norm_spec.invariants, steps);
     let effective_spec = CheckSpec { invariants: &discharged_invs, ..norm_spec };
 
-    let mut schemas = discover_fixed_record_schemas(program, initial, steps);
+    let mut schemas = discover_fixed_record_schemas_with_depth(program, initial, steps, max_record_depth);
     schemas.retain(|v, _| !excluded_vars.contains(v));
     if !avoid_str_keys.is_empty() {
-        schemas.retain(|_, fields| fields.iter().all(|f| !avoid_str_keys.contains(f)));
+        let mut coarsened = BTreeMap::new();
+        for (v, s) in schemas {
+            let c = s.coarsen_avoiding_keys(avoid_str_keys);
+            if c.is_record() {
+                coarsened.insert(v, c);
+            }
+        }
+        schemas = coarsened;
     }
     let mut all_obs: Vec<Expr> = effective_spec.all_exprs().cloned().collect();
     all_obs.extend(extra_obs.iter().cloned());
@@ -367,7 +377,7 @@ where
     // `dead_plan` never tries to re-erase them (they have no deps in the
     // residual branches, so marking them in `forced_live` cannot pollute live
     // coordinates of retained variables).
-    let mut forced_live: BTreeSet<ReadCoord> = excluded_vars.iter().map(|&v| ReadCoord::Whole(v)).collect();
+    let mut forced_live: BTreeSet<ReadCoord> = excluded_vars.iter().map(|&v| ReadCoord::whole(v)).collect();
     let (omitted_whole, partial) = loop {
         let (dead_whole, dead_partial) = graph.dead_plan(&forced_live);
         if dead_whole.is_empty() && dead_partial.is_empty() {
@@ -376,21 +386,22 @@ where
         let mut pruned_any = false;
         for &v in &dead_whole {
             if let Some(schema) = schemas.get(&v).filter(|_| !graph.scratch_read_vars.contains(&v)) {
-                for f in schema {
-                    if !record_field_certifiable(totality, v, schema, f, &dead_whole, &dead_partial, initial, steps) {
-                        forced_live.insert(ReadCoord::Field(v, f.clone()));
+                for path in schema.leaf_paths() {
+                    if !record_leaf_certifiable(totality, v, schema, &schemas, &path, &dead_whole, &dead_partial, initial, steps) {
+                        forced_live.insert(ReadCoord::path(v, path));
                         pruned_any = true;
                     }
                 }
             } else if !whole_var_certifiable(totality, v, &dead_whole, &dead_partial, &graph.scratch_read_vars, initial, steps) {
-                forced_live.insert(ReadCoord::Whole(v));
+                forced_live.insert(ReadCoord::whole(v));
                 pruned_any = true;
             }
         }
         for (&v, plan) in &dead_partial {
-            for f in &plan.dead_fields {
-                if !record_field_certifiable(totality, v, &plan.schema, f, &dead_whole, &dead_partial, initial, steps) {
-                    forced_live.insert(ReadCoord::Field(v, f.clone()));
+            let schema = plan.schema();
+            for path in plan.dead_leaves() {
+                if !record_leaf_certifiable(totality, v, &schema, &schemas, &path, &dead_whole, &dead_partial, initial, steps) {
+                    forced_live.insert(ReadCoord::path(v, path));
                     pruned_any = true;
                 }
             }
@@ -449,6 +460,7 @@ fn run_erasure_pipeline<Extra, Prep, Prune, Emit>(
     next: &Expr,
     spec: CheckSpec<'_>,
     avoid_str_keys: &BTreeSet<Arc<str>>,
+    max_record_depth: usize,
     cert_kind: ProofCertKind,
     prepare_extra: Prep,
     mut extra_prune: Prune,
@@ -460,7 +472,7 @@ where
         &Extra,
         &[VarId],
         &BTreeMap<VarId, PartialRecordPlan>,
-        &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+        &BTreeMap<VarId, RecordSchema>,
         &HashMap<DefId, Option<BTreeSet<VarId>>>,
         &TotalityChecker<'_>,
         &[Branch],
@@ -500,6 +512,7 @@ where
         &BTreeSet::new(),
         expand.opaque_vars_cache(),
         &totality,
+        max_record_depth,
         |dw, dp, sch, ov, tot, st, fl| extra_prune(&extra, dw, dp, sch, ov, tot, st, fl),
     )?;
     let effective_spec = CheckSpec { invariants: &plan.discharged_invs, ..norm_spec };
@@ -519,8 +532,8 @@ where
 }
 
 /// Derive a connected `ErasureRule` projection while refusing to partially
-/// erase any fixed-schema record variable whose schema contains a string field
-/// name moved by an active symmetry group (`avoid_str_keys`).
+/// erase any fixed-schema record node whose keys collide with an active
+/// symmetry group (`avoid_str_keys`).
 pub fn unobserved_projection_with_spec_avoiding(
     program: &Program,
     cfg: &Config,
@@ -536,6 +549,7 @@ pub fn unobserved_projection_with_spec_avoiding(
         next,
         spec,
         avoid_str_keys,
+        MAX_RECORD_DEPTH,
         ProofCertKind::Erasure,
         |_, _, _| Some(((), Vec::new())),
         |_, _, _, _, _, _, _, _| Some(false),
@@ -557,14 +571,7 @@ pub(super) fn build_erasure_view(
         .map(|(i, v)| {
             let vid = VarId(i as u32);
             if let Some(plan) = partial.get(&vid) {
-                let entries = plan
-                    .live_fields
-                    .iter()
-                    .map(|f| {
-                        (f.clone(), Expr::new(ExprKind::Field { record: Expr::new(ExprKind::Var(vid), v.span), field: f.clone() }, v.span))
-                    })
-                    .collect();
-                Expr::new(ExprKind::Record(entries), v.span)
+                build_projected_record_expr(vid, &[], &plan.tree, v.span)
             } else {
                 Expr::new(ExprKind::Var(vid), v.span)
             }
@@ -650,30 +657,32 @@ pub(super) fn whole_var_certifiable(
     true
 }
 
-/// Verify that candidate dead field `(v, field)` of fixed-schema record `v`
-/// has a proved-total, 32-bit overflow-free pure RHS on every `Init` and `Next`
-/// branch (including direct copies of proven fixed-schema fields and
+/// Verify that candidate dead leaf `(v, path)` of fixed-schema nested record
+/// `v` has a proved-total, 32-bit overflow-free pure RHS on every `Init` and
+/// `Next` branch (including direct copies of proven fixed-schema paths and
 /// deterministic reads of earlier-bound retained primed variables `u'`).
 #[allow(clippy::too_many_arguments)]
-pub(in crate::optimize::phase) fn record_field_certifiable(
+pub(in crate::optimize::phase) fn record_leaf_certifiable(
     totality: &TotalityChecker<'_>,
     v: VarId,
-    schema: &BTreeSet<Arc<str>>,
-    field: &str,
+    schema: &RecordSchema,
+    schemas: &BTreeMap<VarId, RecordSchema>,
+    path: &[Arc<str>],
     omitted_whole: &[VarId],
     partial: &BTreeMap<VarId, PartialRecordPlan>,
     initial: &[Branch],
     steps: &[Branch],
 ) -> bool {
     for (branches, primed) in [(initial, false), (steps, true)] {
+        let ks = primed.then_some(schemas);
         for b in branches {
-            let Some(bind) = branch_record_binding(b, v, schema, primed) else {
+            let Some(bind) = branch_record_binding(b, v, schema, ks, primed) else {
                 return false;
             };
             let RecordBranchBinding::Assign { term_idx, decomposed } = bind else {
                 continue;
             };
-            let Some(rhs) = decomposed.fields.get(field) else {
+            let Some(rhs) = decomposed.get_leaf(path) else {
                 return false;
             };
             // Any shadowed expression (overwritten by `@@` or sequential `EXCEPT`)
@@ -690,11 +699,11 @@ pub(in crate::optimize::phase) fn record_field_certifiable(
                     return false;
                 }
             }
-            // Direct read of a proven fixed-schema field on `v` in `Next`
-            // (e.g. `recorder["maxEpoch"]` on unchanged actions) is always total.
+            // Direct read of a proven fixed-schema path in `Next` (self-copy,
+            // sibling swap, or cross-variable fixed-record copy) is always total.
             if primed {
-                if let Some((u, ref f)) = extract_var_field_read(rhs) {
-                    if u == v && schema.contains(f) {
+                if let Some((u, ref p)) = extract_var_field_path(rhs) {
+                    if schemas.get(&u).and_then(|s| s.get_path(p)).is_some() {
                         continue;
                     }
                 }

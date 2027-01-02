@@ -56,6 +56,7 @@ SUPPORTED_NAMESPACES = (
 DEFAULT_CASES = (
     ("GeneratedErasure", "check", "proofs/symmetry/Erased.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedErasure", "check", "proofs/symmetry/ErasedRecordFields.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedErasure", "check", "proofs/symmetry/ErasedNestedRecordFields.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedHistory", "check", "proofs/history/Feedback.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     (
         "GeneratedOrdered",
@@ -128,6 +129,15 @@ DEFAULT_CASES = (
     ),
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/ErasedMultiKey.tla", None, ("-interp", "-optimize"), (0,)),
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/ErasedRecordFieldsSym.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/ErasedNestedRecordFieldsSym.tla", None, ("-interp", "-optimize"), (0,)),
+    (
+        "GeneratedErasedEquivSymmetry",
+        "check",
+        "proofs/symmetry/ErasedNestedRecordFieldsSym.tla",
+        "CONSTANT Server = {1, 2, 3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ("-interp", "-optimize"),
+        (0,),
+    ),
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/TupleViewEquiv.tla", None, ("-interp",), (0,)),
     ("GeneratedThresholdCounter", "check", "proofs/counter/ThresholdProtocol.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedConfluence", "check", "proofs/confluence/StagedPipeline.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
@@ -261,6 +271,7 @@ DEFAULT_CASES = (
     ("GeneratedDerivedState", "check", "proofs/derived/CachedQuorum.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedSequentialProjection", "check", "proofs/derived/ZabComposed.tla", "CONSTANT Server = {s1, s2, s3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n", ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedSequentialProjection", "check", "proofs/derived/ZabComposed.tla", "CONSTANT Server = {s1, s2, s3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Inv\nCHECK_DEADLOCK FALSE\n", ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedSequentialProjection", "check", "proofs/derived/DerivedNestedErasure.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedSequentialSymmetry", "check", "proofs/derived/ZabComposed.tla", None, ("-interp", "-optimize"), (0,)),
     ("GeneratedSequentialSymmetry", "check", "proofs/derived/ZabComposed.tla", "CONSTANT Server = {s1, s2, s3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Inv\nCHECK_DEADLOCK FALSE\n", ("-interp", "-optimize"), (0,)),
     ("GeneratedMessageCount", "check", "proofs/msg_count/BroadcastSafety.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
@@ -286,6 +297,24 @@ DEFAULT_CASES = (
 THEOREMS = {
     "certificate", "optimization_correct", "specification_correct",
     "counterexample_lifts", "deadlock_preserved",
+}
+RECORD_ERASURE_THEOREMS = {
+    "schema_well_formed",
+    "live_origin_valid",
+    "live_slot_complete",
+    "slot_origin_valid",
+    "whole_slot_valid",
+    "dead_slot_complete",
+    "init_shadowed_ok",
+    "step_shadowed_ok",
+    "schema_invariant",
+    "project_reconstruct",
+    "reconstruct_project_valid",
+    "extract_reconstruct",
+    "live_sibling_reads_original",
+    "domain_preserved",
+    "shadowed_init_defined",
+    "shadowed_step_defined",
 }
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
@@ -377,6 +406,12 @@ MSG_COUNT_MUTATIONS = (
     ("| .resetIdx .subsetPool => false", "| .resetIdx .subsetPool => true", "accepted subsetPool reset in stepBufPreservesBufEq"),
 )
 
+ERASURE_MODEL_MUTATIONS = (
+    ("next c d := ∃ w, m.step c d w", "next c d := False ∧ ∃ w, m.step c d w", "removed reduced successors"),
+    ("s.2 = m.seed s.1 w", "False ∧ s.2 = m.seed s.1 w", "removed concrete hidden initialization"),
+    ("t.2 = m.update s.1 t.1 w s.2", "False ∧ t.2 = m.update s.1 t.1 w s.2", "removed concrete hidden successors"),
+)
+
 # Declarative preamble mutation rules keyed by certificate family
 # (`"GeneratedEquivSymmetry:partial"` selects the partial-evaluator variant).
 MUTATION_RULES = {
@@ -390,9 +425,18 @@ MUTATION_RULES = {
         ("t.1 = (s.1 && decide (m.delta w = 0))", "t.1 = s.1", "failed to advance the reduced phase"),
     ),
     "GeneratedErasure": (
-        ("next c d := ∃ w, m.step c d w", "next c d := False ∧ ∃ w, m.step c d w", "removed reduced successors"),
-        ("s.2 = m.seed s.1 w", "False ∧ s.2 = m.seed s.1 w", "removed concrete hidden initialization"),
-        ("t.2 = m.update s.1 t.1 w s.2", "False ∧ t.2 = m.update s.1 t.1 w s.2", "removed concrete hidden successors"),
+        ("if sc.hasLive then (vk, projectVal sc vc) :: projectFields srest vrest",
+         "if sc.hasLive then projectFields srest vrest",
+         "dropped live record fields in projectFields"),
+        ("next k l := ∃ w, m.keyValid k ∧ m.keyValid l ∧ m.step k l (m.readLive k.projRecs) (m.readLive l.projRecs) w",
+         "next k l := False ∧ ∃ w, m.keyValid k ∧ m.keyValid l ∧ m.step k l (m.readLive k.projRecs) (m.readLive l.projRecs) w",
+         "removed reduced record-erasure successors"),
+        ("s = m.mkRaw (m.projectRaw s) (m.seed (m.projectRaw s) (m.readLive s.recs) w)",
+         "False ∧ s = m.mkRaw (m.projectRaw s) (m.seed (m.projectRaw s) (m.readLive s.recs) w)",
+         "removed concrete hidden initialization"),
+        ("t = m.mkRaw (m.projectRaw t) (m.update (m.projectRaw s) (m.projectRaw t) (m.readLive s.recs) (m.readLive t.recs) w (m.extractHidden s))",
+         "False ∧ t = m.mkRaw (m.projectRaw t) (m.update (m.projectRaw s) (m.projectRaw t) (m.readLive s.recs) (m.readLive t.recs) w (m.extractHidden s))",
+         "removed concrete hidden successors"),
     ),
     "GeneratedLength": (
         ("| .keep => n", "| .keep => 0", "discarded preserved length"),
@@ -413,8 +457,15 @@ MUTATION_RULES = {
     ) + _sim_quotient_mutations("partial orbit quotient"),
     "GeneratedEquivSymmetry": EQUIV_SYMMETRY_MUTATIONS,
     "GeneratedErasedEquivSymmetry": EQUIV_SYMMETRY_MUTATIONS + (
-        ("s.2 = m.hiddenSeed b s.1 ws", "False ∧ s.2 = m.hiddenSeed b s.1 ws", "removed concrete hidden initialization"),
-        ("t.2 = m.hiddenUpdate b s.1 t.1 ws s.2", "False ∧ t.2 = m.hiddenUpdate b s.1 t.1 ws s.2", "removed concrete hidden successors"),
+        ("if sc.hasLive then (vk, projectVal sc vc) :: projectFields srest vrest",
+         "if sc.hasLive then projectFields srest vrest",
+         "dropped live record fields in projectFields"),
+        ("s = m.mkRaw (m.eraseRaw s) (m.projectRecs s.recs) (m.hiddenSeed b (m.eraseRaw s) ws)",
+         "False ∧ s = m.mkRaw (m.eraseRaw s) (m.projectRecs s.recs) (m.hiddenSeed b (m.eraseRaw s) ws)",
+         "removed concrete hidden initialization"),
+        ("t = m.mkRaw (m.eraseRaw t) (m.projectRecs t.recs)\n        (m.hiddenUpdate b (m.eraseRaw s) (m.eraseRaw t) ws (m.extractHidden s))",
+         "False ∧ t = m.mkRaw (m.eraseRaw t) (m.projectRecs t.recs)\n        (m.hiddenUpdate b (m.eraseRaw s) (m.eraseRaw t) ws (m.extractHidden s))",
+         "removed concrete hidden successors"),
     ),
     "GeneratedSubgroupSymmetry": SUBGROUP_CORE_MUTATIONS + _sim_quotient_mutations("subgroup quotient"),
     "GeneratedChooseSymmetry": (
@@ -992,6 +1043,151 @@ def check_positive(lean, path, namespace, theorems, lean_pool=None):
     return axioms
 
 
+def _add_record_erasure_gen_mutations(namespace, gen_block, preamble, ns_open, ns_close, suffix, path, add_mutation):
+    pcount_m = re.search(r"(?m)^abbrev PartialCount : Nat := (\d+)$", gen_block)
+    if pcount_m is None:
+        raise RuntimeError(f"{path}: missing PartialCount in {namespace}")
+    pcount = int(pcount_m[1])
+    if pcount > 0:
+        dead_tbl = re.search(r"(?m)^def deadSlot\b[\s\S]*?(?=\ntheorem |\ndef |\nend |\Z)", gen_block)
+        live_tbl = re.search(r"(?m)^def liveOrigin\b[\s\S]*?(?=\ndef |\ntheorem |\nend |\Z)", gen_block)
+        if dead_tbl is None or live_tbl is None:
+            raise RuntimeError(f"{path}: missing deadSlot/liveOrigin for PartialCount={pcount}")
+        dead_arms = list(re.finditer(
+            r"(?m)^(  \| (\d+), (\[[^\n]+\]) => some ⟨(\d+), by decide⟩)$",
+            dead_tbl[0],
+        ))
+        if not dead_arms:
+            raise RuntimeError(f"{path}: empty deadSlot table for PartialCount={pcount}")
+        first_dead_r, first_dead_path = dead_arms[0].group(2), dead_arms[0].group(3)
+        live_arms = list(re.finditer(
+            r"(?m)^(  \| \d+ => \(⟨(\d+), by decide⟩, )(\[[^\n]+\])(\))$",
+            live_tbl[0],
+        ))
+        live_arm = next((m for m in live_arms if m.group(2) == first_dead_r), None)
+        if live_arm is None:
+            raise RuntimeError(f"{path}: no liveOrigin arm found for partial record {first_dead_r}")
+        mutated_live = (
+            live_tbl[0][:live_arm.start()]
+            + f"{live_arm[1]}{first_dead_path}{live_arm[4]}"
+            + live_tbl[0][live_arm.end():]
+        )
+        new_gen = replace_once_in(gen_block, live_tbl[0], mutated_live, path, "swapped live leaf path to dead sibling path")
+        add_mutation(preamble + ns_open + new_gen + ns_close + suffix, "swapped live leaf path to dead sibling path")
+        if len(dead_arms) >= 2:
+            a0, a1 = dead_arms[0], dead_arms[1]
+            swapped_dead = (
+                dead_tbl[0][:a0.start()]
+                + f"  | {a0[2]}, {a0[3]} => some ⟨{a1[4]}, by decide⟩"
+                + dead_tbl[0][a0.end():a1.start()]
+                + f"  | {a1[2]}, {a1[3]} => some ⟨{a0[4]}, by decide⟩"
+                + dead_tbl[0][a1.end():]
+            )
+            new_gen = replace_once_in(gen_block, dead_tbl[0], swapped_dead, path, "swapped dead sibling slot paths")
+            add_mutation(preamble + ns_open + new_gen + ns_close + suffix, "swapped dead sibling slot paths")
+        if namespace == "GeneratedErasedEquivSymmetry":
+            # Swap a live sibling leaf key with a dead sibling leaf key across
+            # ALL record-schema and path tables simultaneously so every schema
+            # bijection theorem still holds while `init_matches_schema` /
+            # `step_matches_schema` must reject the mismatch against `initBranches`
+            # / `stepBranches`.
+            schema_region = re.search(r"(?m)^def partialSchema\b[\s\S]*?(?=\ndef partialVar\b)", gen_block)
+            if schema_region is None:
+                raise RuntimeError(f"{path}: missing partialSchema..partialVar region in {namespace}")
+            all_anc = {k for m in live_arms + dead_arms for k in json.loads(m.group(3))[:-1]}
+            sibling_pair = None
+            for lm in live_arms:
+                lpath = json.loads(lm.group(3))
+                for dm in dead_arms:
+                    if dm.group(2) != lm.group(2):
+                        continue
+                    dpath = json.loads(dm.group(3))
+                    if lpath[:-1] == dpath[:-1] and lpath[-1] != dpath[-1]:
+                        if lpath[-1] not in all_anc and dpath[-1] not in all_anc:
+                            sibling_pair = (lpath[-1], dpath[-1])
+                            break
+                if sibling_pair is not None:
+                    break
+            if sibling_pair is not None:
+                lk, dk = sibling_pair
+                ql, qd = json.dumps(lk), json.dumps(dk)
+                placeholder = '"__TLX_SWAP_SIBLING_KEY__"'
+                swapped_region = schema_region[0].replace(ql, placeholder).replace(qd, ql).replace(placeholder, qd)
+                new_gen = replace_once_in(
+                    gen_block,
+                    schema_region[0],
+                    swapped_region,
+                    path,
+                    "swapped live/dead sibling keys across schema tables against EquivRule branches",
+                )
+                add_mutation(
+                    preamble + ns_open + new_gen + ns_close + suffix,
+                    "swapped live/dead sibling keys across schema tables against EquivRule branches",
+                )
+            else:
+                ka_tbl = re.search(r"(?m)^def keyAtom\b[\s\S]*?(?=\ntheorem |\ndef |\nend |\Z)", gen_block)
+                if ka_tbl is None:
+                    raise RuntimeError(f"{path}: missing keyAtom in {namespace}")
+                retained_keys = []
+                for lm in live_arms:
+                    for key in json.loads(lm.group(3)):
+                        if key not in retained_keys:
+                            retained_keys.append(key)
+                ka_arm = None
+                for key in retained_keys:
+                    ka_arm = re.search(rf"(?m)^(  \| {re.escape(json.dumps(key))} => )(\d+)$", ka_tbl[0])
+                    if ka_arm is not None:
+                        break
+                if ka_arm is None:
+                    raise RuntimeError(
+                        f"{path}: no keyAtom arm found for retained liveOrigin keys {retained_keys!r} in {namespace}"
+                    )
+                mut_ka = ka_tbl[0][:ka_arm.start()] + f"{ka_arm[1]}{int(ka_arm[2]) + 9999}" + ka_tbl[0][ka_arm.end():]
+                new_gen = replace_once_in(gen_block, ka_tbl[0], mut_ka, path, "corrupted keyAtom binding against EquivRule branches")
+                add_mutation(preamble + ns_open + new_gen + ns_close + suffix, "corrupted keyAtom binding against EquivRule branches")
+
+    step_obl_tbl = re.search(r"(?m)^def stepBranchObls\b[\s\S]*?(?=\ntheorem |\ndef |\nend |\Z)", gen_block)
+    init_obl_tbl = re.search(r"(?m)^def initBranchObls\b[\s\S]*?(?=\ntheorem |\ndef |\nend |\Z)", gen_block)
+    val_step_decl = re.search(r"(?m)^def validatedStepShadowed : List ShadowedObl := \[[^\n]*\]$", gen_block)
+    val_init_decl = re.search(r"(?m)^def validatedInitShadowed : List ShadowedObl := \[[^\n]*\]$", gen_block)
+    if step_obl_tbl is None or init_obl_tbl is None or val_step_decl is None or val_init_decl is None:
+        raise RuntimeError(f"{path}: missing validated shadowed obligation tables in {namespace}")
+    obl_pat = r"(?m)^(  \| \d+ => \[)(⟨(\d+), (\d+), (\d+)⟩)(?:, )?([^\n]*\])$"
+    step_obl = re.search(obl_pat, step_obl_tbl[0])
+    init_obl = re.search(obl_pat, init_obl_tbl[0])
+    if step_obl is not None or init_obl is not None:
+        kind, obl_tbl, val_decl, obl_m = (
+            ("step", step_obl_tbl[0], val_step_decl[0], step_obl)
+            if step_obl is not None
+            else ("init", init_obl_tbl[0], val_init_decl[0], init_obl)
+        )
+        # 1. Delete an expected validated obligation entry from the branch while
+        #    leaving `validated*Shadowed` and every `some` wrapper intact.
+        deleted_tbl = obl_tbl[:obl_m.start()] + f"{obl_m[1]}{obl_m[6]}" + obl_tbl[obl_m.end():]
+        new_gen = replace_once_in(gen_block, obl_tbl, deleted_tbl, path, f"deleted expected shadowed {kind} obligation entry")
+        add_mutation(preamble + ns_open + new_gen + ns_close + suffix, f"deleted expected shadowed {kind} obligation entry")
+        # 2. Substitute a term from another guard across BOTH the branch table and
+        #    the validated table simultaneously (keeping every `some` intact):
+        #    must still fail because `o.guardId` disagrees with the actual branch guard.
+        orig_obl = obl_m[2]
+        foreign_obl = f"⟨{obl_m[3]}, {int(obl_m[4]) + 1}, {int(obl_m[5]) + 1}⟩"
+        swapped_tbl = obl_tbl[:obl_m.start(2)] + foreign_obl + obl_tbl[obl_m.end(2):]
+        swapped_val = replace_once_in(val_decl, orig_obl, foreign_obl, path, f"substituted shadowed {kind} obligation from another guard")
+        new_gen = replace_once_in(gen_block, obl_tbl, swapped_tbl, path, f"substituted shadowed {kind} obligation from another guard")
+        new_gen = replace_once_in(new_gen, val_decl, swapped_val, path, f"substituted shadowed {kind} obligation from another guard")
+        add_mutation(preamble + ns_open + new_gen + ns_close + suffix, f"substituted shadowed {kind} obligation from another guard")
+    else:
+        empty_arm = re.search(r"(?m)^(  \| 0 => )\[\]$", step_obl_tbl[0])
+        if empty_arm is None:
+            raise RuntimeError(f"{path}: no stepBranchObls branch arm found in {namespace}")
+        injected_tbl = step_obl_tbl[0][:empty_arm.start()] + f"{empty_arm[1]}[⟨0, 0, 9999⟩]" + step_obl_tbl[0][empty_arm.end():]
+        new_gen = replace_once_in(gen_block, step_obl_tbl[0], injected_tbl, path, "injected unvalidated shadowed step obligation")
+        add_mutation(preamble + ns_open + new_gen + ns_close + suffix, "injected unvalidated shadowed step obligation")
+        omitted_val = val_step_decl[0].replace("[]", "[⟨0, 0, 9999⟩]", 1)
+        new_gen = replace_once_in(gen_block, val_step_decl[0], omitted_val, path, "omitted validated shadowed step obligation from branch")
+        add_mutation(preamble + ns_open + new_gen + ns_close + suffix, "omitted validated shadowed step obligation from branch")
+
+
 def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     source = path.read_text()
     namespace, preamble, ns_open, gen_block, ns_close, suffix = split_certificate(path, source)
@@ -1026,9 +1222,16 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     if has_def_declared != has_def_canonical:
         raise RuntimeError(f"{path}: mismatched defSubstDeclared/defSubstAppliedCanonical declarations")
 
+    has_record_erasure = re.search(r"(?m)^abbrev PartialCount : Nat := \d+$", gen_block) is not None
     theorems = THEOREMS | ({"runtime_key_equivalent"} if namespace in {"GeneratedOrdered", "GeneratedNested", "GeneratedLive"} else set())
     if namespace == "GeneratedErasure":
-        theorems |= {"project_equivariant", "reduced_automorphism_of_concrete"}
+        theorems |= RECORD_ERASURE_THEOREMS | {
+            "raw_optimization_correct",
+            "project_equivariant",
+            "reduced_automorphism_of_concrete",
+        }
+    if namespace == "GeneratedSequentialProjection" and has_record_erasure:
+        theorems |= RECORD_ERASURE_THEOREMS
     if namespace == "GeneratedDerivedState":
         theorems |= {"reconstruct_project_of_valid", "project_reconstruct"}
     if namespace in {
@@ -1119,7 +1322,13 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     if has_int_sorts:
         theorems |= {"sorts_valid"}
     if namespace == "GeneratedErasedEquivSymmetry":
-        theorems |= {"erasure_certificate"}
+        theorems |= RECORD_ERASURE_THEOREMS | {
+            "partial_var_left",
+            "partial_var_right",
+            "init_matches_schema",
+            "step_matches_schema",
+            "erasure_certificate",
+        }
     if namespace == "GeneratedFieldSymmetry":
         theorems |= {"field_certificate", "symmetry_certificate"}
     if namespace == "GeneratedThresholdSymmetry":
@@ -1252,9 +1461,10 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
             if namespace == "GeneratedAgeHistory" and has_commutes:
                 preamble_changes.append(("m.change s.1.1 d w (presence s.1.2) s.2 k", "m.change s.1.1 d w (presence s.1.2) (History.summary m.predicate History.empty) k", "discarded timestamp history feedback"))
             if namespace in {"GeneratedSequentialProjection", "GeneratedSequentialSymmetry"}:
+                erasure_rules = MUTATION_RULES["GeneratedErasure"] if has_record_erasure else ERASURE_MODEL_MUTATIONS
                 for candidate_rule in (
                     MUTATION_RULES["GeneratedDerivedState"]
-                    + MUTATION_RULES["GeneratedErasure"]
+                    + erasure_rules
                     + FIELD_MUTATIONS
                     + (KEY_RENAME_MUTATION if namespace == "GeneratedSequentialSymmetry" else ())
                 ):
@@ -1262,6 +1472,13 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                         preamble_changes.append(candidate_rule)
             for before, after, label in preamble_changes:
                 add_preamble_mutation(before, after, label)
+
+            if namespace in {"GeneratedErasure", "GeneratedErasedEquivSymmetry"} or (
+                namespace == "GeneratedSequentialProjection" and has_record_erasure
+            ):
+                _add_record_erasure_gen_mutations(
+                    namespace, gen_block, preamble, ns_open, ns_close, suffix, path, add_mutation
+                )
 
             if namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry"}:
                 scount_m = re.search(r"(?m)^abbrev SCount : Nat := (\d+)$", gen_block)
