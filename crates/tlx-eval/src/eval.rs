@@ -409,7 +409,7 @@ impl Interp {
                 }
             }
             ExprKind::Let { defs, body } => {
-                let (env2, _frame) = self.let_env(defs, env);
+                let (env2, _frame) = self.let_env(defs, env, cx);
                 self.eval(body, &env2, cx)?
             }
             ExprKind::SetEnum(es) => {

@@ -98,62 +98,152 @@ impl LetSlot {
     }
 }
 
+/// Scope governing when a [`LetFrameBlock`]'s cached values apply.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LetScope {
+    /// Fixed enclosing unprimed state (`Ctx::can_memo_unprimed_env()`):
+    /// constant, state, or unprimed/unshifted `Next` action, where `s0` stays
+    /// fixed even as `Enumerator` advances `state_frame_id` across `s1`
+    /// assignments.
+    UnprimedEnv,
+    /// Exact state valuation (`cx.state_frame_id() == id`): used for `LET`
+    /// frames opened in `Init`, primed, or shifted contexts (sharing
+    /// expression-local `LET`s within one valuation while rejecting reads and
+    /// writes across `Init` assignments/backtracks) and for `RecursiveFcn`
+    /// self-bindings scoped to their captured `Snap`.
+    ExactFrame(u64),
+}
+
+impl LetScope {
+    #[inline]
+    pub(crate) fn matches(self, cx: &crate::eval::Ctx) -> bool {
+        match self {
+            LetScope::UnprimedEnv => cx.can_memo_unprimed_env(),
+            LetScope::ExactFrame(id) => cx.state_frame_id() == id && (id != 0 || cx.is_const()),
+        }
+    }
+}
+
+enum LetSlots {
+    One(LetSlot),
+    Many(Box<[LetSlot]>),
+}
+
+impl LetSlots {
+    #[inline]
+    fn get(&self, idx: u32) -> &LetSlot {
+        match self {
+            LetSlots::One(s) => {
+                debug_assert_eq!(idx, 0);
+                s
+            }
+            LetSlots::Many(s) => &s[idx as usize],
+        }
+    }
+}
+
+/// Shared backing storage for a `LetFrame` or `RecursiveFcn` self-binding:
+/// one [`LetScope`] plus the `LetSlot`s of its cacheable definitions.
+pub struct LetFrameBlock {
+    scope: LetScope,
+    slots: LetSlots,
+}
+
+impl LetFrameBlock {
+    pub(crate) fn new(scope: LetScope, count: usize) -> Self {
+        let slots =
+            if count == 1 { LetSlots::One(LetSlot::default()) } else { LetSlots::Many((0..count).map(|_| LetSlot::default()).collect()) };
+        Self { scope, slots }
+    }
+
+    pub(crate) fn single_strict(scope: LetScope, v: Value) -> Self {
+        Self { scope, slots: LetSlots::One(LetSlot::with_strict(v)) }
+    }
+}
+
 /// The value cache of a 0-ary LET definition (`Binding::LetCache`): a cell
 /// of the caches of the definitions of its LET (allocated together).
 #[derive(Clone)]
 pub enum LetCell {
-    /// A cache the environment owns (e.g. holding a value computed
-    /// elsewhere): cell 0.
-    Owned(Arc<[LetSlot]>),
-    /// Cell `i` of caches owned by the evaluation of their LET
-    /// (`LetFrame`), which environments only refer to: a lazy value cached
-    /// there captures the environment (`{x \in S : P}`, `[x \in S |-> e]`),
-    /// which would otherwise keep its own cache, and so itself, alive (an
-    /// `Arc` cycle, leaked). Once the evaluation of the LET has ended, the
-    /// definition is evaluated again where a lazy value uses it (it is
-    /// deterministic).
-    Frame(std::sync::Weak<[LetSlot]>, u32),
+    /// A fixed value the environment owns (e.g. a compiler-hoisted LET value
+    /// passed to an interpreter fallback or constant folder).
+    Owned(Arc<LetSlot>),
+    /// Cell `i` of caches owned by the evaluation of their LET (`LetFrame`)
+    /// or a `RecursiveFcn` body evaluation (`lazy/fcn.rs`), which environments
+    /// only refer to weakly: a lazy value cached there captures the environment
+    /// (`{x \in S : P}`, `[x \in S |-> e]`), which would otherwise keep its
+    /// own cache, and so itself, alive (an `Arc` cycle, leaked). Once the
+    /// evaluation of the LET has ended, the definition is evaluated again
+    /// where a lazy value uses it (it is deterministic).
+    Frame(std::sync::Weak<LetFrameBlock>, u32),
 }
 
 impl LetCell {
     /// A cache holding `v` (strict value).
     pub fn with_value(v: Value) -> LetCell {
-        LetCell::Owned(Arc::new([LetSlot::with_strict(v)]))
+        LetCell::Owned(Arc::new(LetSlot::with_strict(v)))
     }
 
     /// The cache, unless the evaluation of its LET has ended.
     pub fn get(&self) -> Option<LetRef> {
         match self {
-            LetCell::Owned(c) => Some(LetRef(c.clone(), 0)),
-            LetCell::Frame(w, i) => w.upgrade().map(|c| LetRef(c, *i)),
+            LetCell::Owned(s) => Some(LetRef(LetRefInner::Owned(s.clone()))),
+            LetCell::Frame(w, i) => w.upgrade().map(|b| LetRef(LetRefInner::Frame(b, *i))),
         }
     }
+
+    /// The cache usable in `cx`, enforcing state-stability and frame-identity
+    /// rules in one place for both strict and `KeepLazy` definition calls:
+    /// - `Owned`: fixed pre-evaluated value; valid whenever
+    ///   `cx.can_read_fixed_let()` (`!primed && !shifted`), including delegated
+    ///   `Init` expressions where the partial state is fixed.
+    /// - `Frame`: owned by a [`LetFrameBlock`]; valid only while alive and
+    ///   matching its [`LetScope`] (`UnprimedEnv` or `ExactFrame`).
+    pub(crate) fn get_in(&self, cx: &crate::eval::Ctx) -> Option<LetRef> {
+        match self {
+            LetCell::Owned(s) => cx.can_read_fixed_let().then(|| LetRef(LetRefInner::Owned(s.clone()))),
+            LetCell::Frame(w, i) => w.upgrade().filter(|b| b.scope.matches(cx)).map(|b| LetRef(LetRefInner::Frame(b, *i))),
+        }
+    }
+}
+
+enum LetRefInner {
+    Owned(Arc<LetSlot>),
+    Frame(Arc<LetFrameBlock>, u32),
 }
 
 /// A LET definition's cache (`LetCell::get`). Dereferences to the strict
 /// `OnceLock<Value>` cell; use [`Self::get_lazy`] / [`Self::set_lazy`] for
 /// `KeepLazy` evaluations.
-pub struct LetRef(Arc<[LetSlot]>, u32);
+pub struct LetRef(LetRefInner);
 
 impl LetRef {
+    #[inline]
+    fn slot(&self) -> &LetSlot {
+        match &self.0 {
+            LetRefInner::Owned(s) => s,
+            LetRefInner::Frame(b, i) => b.slots.get(*i),
+        }
+    }
+
     /// The cached value usable under `KeepLazy` (strict if populated, else
     /// `lazy`).
     #[inline]
     pub fn get_lazy(&self) -> Option<&Value> {
-        let slot = &self.0[self.1 as usize];
+        let slot = self.slot();
         slot.strict.get().or_else(|| slot.lazy.get())
     }
 
     /// Record a `KeepLazy` value (if not already populated).
     #[inline]
     pub fn set_lazy(&self, v: Value) {
-        let _ = self.0[self.1 as usize].lazy.set(v);
+        let _ = self.slot().lazy.set(v);
     }
 
     /// Whether either the strict or `KeepLazy` cell holds a lazy callable.
     #[inline]
     pub(crate) fn has_lazy_callable(&self) -> bool {
-        self.0[self.1 as usize].has_lazy_callable()
+        self.slot().has_lazy_callable()
     }
 }
 
@@ -161,19 +251,19 @@ impl std::ops::Deref for LetRef {
     type Target = std::sync::OnceLock<Value>;
 
     fn deref(&self) -> &std::sync::OnceLock<Value> {
-        &self.0[self.1 as usize].strict
+        &self.slot().strict
     }
 }
 
 /// The caches of the definitions of a LET (`Interp::let_env`), alive while
 /// its body is evaluated.
 pub struct LetFrame {
-    _cells: Option<Arc<[LetSlot]>>,
+    _block: Option<Arc<LetFrameBlock>>,
 }
 
 impl LetFrame {
-    pub(crate) fn new(cells: Option<Arc<[LetSlot]>>) -> LetFrame {
-        LetFrame { _cells: cells }
+    pub(crate) fn new(block: Option<Arc<LetFrameBlock>>) -> LetFrame {
+        LetFrame { _block: block }
     }
 }
 
@@ -1076,8 +1166,9 @@ impl Env {
             Binding::Name(_, env) => env.has_lazy_callable_at(depth + 1),
             Binding::Op(OpVal::Lambda(lam)) => lam.env.has_lazy_callable_at(depth + 1),
             Binding::Op(OpVal::Ref(_)) => false,
-            Binding::LetCache(LetCell::Owned(cells)) => cells.iter().any(LetSlot::has_lazy_callable),
-            // `LetCell::Frame` holds only a `Weak` owned by the enclosing `LetFrame`.
+            Binding::LetCache(LetCell::Owned(slot)) => slot.has_lazy_callable(),
+            // `LetCell::Frame` holds only a `Weak` owned by the enclosing
+            // `LetFrame` or `RecursiveFcn::apply_with_lazy`.
             Binding::LetCache(LetCell::Frame(..)) => false,
         })
     }
@@ -1158,9 +1249,7 @@ impl Env {
                         effect_cache: std::sync::atomic::AtomicU8::new(lam.effect_cache.load(std::sync::atomic::Ordering::Relaxed)),
                     }))),
                     Binding::Op(OpVal::Ref(r)) => Binding::Op(OpVal::Ref(*r)),
-                    Binding::LetCache(LetCell::Owned(cells)) => {
-                        Binding::LetCache(LetCell::Owned(cells.iter().map(|c| c.map_values(f)).collect()))
-                    }
+                    Binding::LetCache(LetCell::Owned(slot)) => Binding::LetCache(LetCell::Owned(Arc::new(slot.map_values(f)))),
                     Binding::LetCache(LetCell::Frame(w, i)) => Binding::LetCache(LetCell::Frame(w.clone(), *i)),
                 };
                 (s.id, b)

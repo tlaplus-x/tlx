@@ -17,7 +17,7 @@ use tlx_front::ast::Span;
 use tlx_sema::hir::{DefId, DefKind, VarId};
 use tlx_value::{LazyFcn, Value};
 
-use crate::env::{Binding, Env, LetCell, LetFrame, LetSlot};
+use crate::env::{Binding, Env, LetCell, LetFrame, LetFrameBlock, LetScope};
 use crate::error::{EResult, EvalError};
 use crate::interp::local::{self, Slot};
 use crate::interp::Interp;
@@ -142,11 +142,17 @@ pub struct Ctx<'a> {
     s1: Option<&'a [Option<Value>]>,
     /// Inside `e'`: unprimed variables are read from `s1`.
     primed: bool,
-    /// Evaluating Init: variables are read from `s1`.
+    /// Evaluating Init: variables are read from the mutable partial state `s1`,
+    /// so `can_memo_unprimed_env` is `false` and `LET` frames entered here use
+    /// `LetScope::ExactFrame(state_frame_id)` (sharing expression-local `LET`s
+    /// within one valuation while rejecting reads and publication across `Init`
+    /// assignments/backtracks); precomputed `LetCell::Owned` values remain
+    /// valid under `can_read_fixed_let`.
     init: bool,
     /// `s0` was switched away from the enclosing context's state (e.g. a
     /// primed `ENABLED` or the right-hand side of `A \cdot B`), so outer
-    /// `LetCache` and memoized `Thunk` entries in `env` do not apply.
+    /// `LetCache` (`UnprimedEnv`/`Owned`) and memoized `Thunk` entries in
+    /// `env` do not apply.
     shifted: bool,
     /// BFS level of the current state (`TLCGet("level")`); 0 in constant and Init contexts.
     level: u32,
@@ -160,7 +166,8 @@ pub struct Ctx<'a> {
     /// state valuation. `0` is reserved exclusively for `Ctx::NONE`; every
     /// other state/action context, prime transition, shift, or `Enumerator`
     /// `s1` mutation/backtrack gets a fresh globally unique non-zero ID so
-    /// frame-scoped `ThunkMemo` entries never alias across differing states.
+    /// frame-scoped `ThunkMemo` and `LetScope::ExactFrame` entries never alias
+    /// across differing states.
     state_frame_id: u64,
 }
 
@@ -461,6 +468,7 @@ impl<'a> Ctx<'a> {
     /// caller-owned monotonic `state_frame_id` (`Enumerator`).
     #[inline]
     pub(crate) fn init_in_frame(s1: &'a [Option<Value>], state_frame_id: u64) -> Ctx<'a> {
+        debug_assert_ne!(state_frame_id, 0, "Init context must use a non-zero monotonic state_frame_id");
         Ctx { s0: None, s1: Some(s1), primed: false, init: true, shifted: false, level: 0, cache: None, keep_lazy: false, state_frame_id }
     }
 
@@ -474,6 +482,7 @@ impl<'a> Ctx<'a> {
         cache: &'a DefCache<'a>,
         state_frame_id: u64,
     ) -> Ctx<'a> {
+        debug_assert_ne!(state_frame_id, 0, "action context must use a non-zero monotonic state_frame_id");
         Ctx::action_at(origin, s1, Some(cache), state_frame_id)
     }
 
@@ -553,10 +562,21 @@ impl<'a> Ctx<'a> {
         !self.init && self.s1.is_some()
     }
 
-    /// Env-scoped `Thunk` / `LetCache` memoization applies: the state of the
-    /// enclosing context was neither primed nor shifted away.
+    /// Unprimed state variables read a fixed outer state: neither primed,
+    /// shifted away by `ENABLED`/`\cdot`, nor a mutable partial `Init` state
+    /// whose assignments change and backtrack within a single `LetFrame`.
+    /// Controls unkeyed `LetCell::Frame` memoization (reads and publication)
+    /// and active-frame state-argument `ThunkMemo` reuse.
     #[inline]
     pub(crate) fn can_memo_unprimed_env(&self) -> bool {
+        !self.primed && !self.shifted && !self.init
+    }
+
+    /// Fixed environment-owned `LetCell::Owned` bindings (precomputed for this
+    /// unshifted evaluation point, e.g. compiler-hoisted `InterpNode` values)
+    /// remain valid: the context was neither primed nor shifted away.
+    #[inline]
+    pub(crate) fn can_read_fixed_let(&self) -> bool {
         !self.primed && !self.shifted
     }
 
@@ -757,18 +777,13 @@ impl Interp {
             count_def_eval(cx);
             return self.def_body(d, &Env::default(), cx, span);
         }
-        if self.let_cacheable[d.idx()] && cx.can_memo_unprimed_env() {
-            if let Some(cell) = env.lookup(crate::env::let_cache_key(d)).and_then(|b| match b {
-                Binding::LetCache(c) => c.get(),
-                _ => None,
-            }) {
-                if let Some(v) = cell.get_lazy() {
-                    return Ok(v.clone());
-                }
-                let v = self.def_body(d, &self.def_env(d, env), cx, span)?;
-                cell.set_lazy(v.clone());
-                return Ok(v);
+        if let Some(cell) = self.let_cache_cell(d, env, cx) {
+            if let Some(v) = cell.get_lazy() {
+                return Ok(v.clone());
             }
+            let v = self.def_body(d, &self.def_env(d, env), cx, span)?;
+            cell.set_lazy(v.clone());
+            return Ok(v);
         }
         self.def_body(d, &self.def_env(d, env), cx, span)
     }
@@ -872,21 +887,16 @@ impl Interp {
                 }
             }
         }
-        if self.let_cacheable[d.idx()] && cx.can_memo_unprimed_env() {
-            if let Some(cell) = env.lookup(crate::env::let_cache_key(d)).and_then(|b| match b {
-                Binding::LetCache(c) => c.get(),
-                _ => None,
-            }) {
-                if let Some(v) = cell.get() {
-                    return Ok(v.clone());
-                }
-                if state_level {
-                    count_def_eval(cx);
-                }
-                let v = self.def_body(d, &self.def_env(d, env), cx, span)?;
-                let _ = cell.set(v.clone());
-                return Ok(v);
+        if let Some(cell) = self.let_cache_cell(d, env, cx) {
+            if let Some(v) = cell.get() {
+                return Ok(v.clone());
             }
+            if state_level {
+                count_def_eval(cx);
+            }
+            let v = self.def_body(d, &self.def_env(d, env), cx, span)?;
+            let _ = cell.set(v.clone());
+            return Ok(v);
         }
         if state_level {
             count_def_eval(cx);
@@ -894,22 +904,49 @@ impl Interp {
         self.def_body(d, &self.def_env(d, env), cx, span)
     }
 
+    /// Look up the `LetCache` slot for 0-ary LET definition `d` usable in `cx`
+    /// (`LetCell::get_in`). Enforces `LetScope::UnprimedEnv` vs.
+    /// `LetScope::ExactFrame` for `LetCell::Frame` (sharing expression-local
+    /// `LET`s and `RecursiveFcn` self-bindings within one `state_frame_id`
+    /// while rejecting reads and publication across `Init` assignments and
+    /// primed/shifted boundaries) and preserves `LetCell::Owned` when
+    /// `!primed && !shifted`.
+    #[inline]
+    fn let_cache_cell(&self, d: DefId, env: &Env, cx: &Ctx) -> Option<crate::env::LetRef> {
+        if !self.let_cacheable[d.idx()] {
+            return None;
+        }
+        match env.lookup(crate::env::let_cache_key(d))? {
+            Binding::LetCache(c) => c.get_in(cx),
+            _ => None,
+        }
+    }
+
     /// `env` with fresh value caches for the cacheable definitions of a LET,
     /// which live as long as the returned frame (keep it while the body is
     /// evaluated; see `LetCell::Frame`).
-    pub(crate) fn let_env(&self, defs: &[DefId], env: &Env) -> (Env, LetFrame) {
+    ///
+    /// When `cx.can_memo_unprimed_env()` holds (constant, complete state, or
+    /// unprimed/unshifted `Next`), the frame uses `LetScope::UnprimedEnv` so
+    /// unprimed LETs stay shared across `s1` assignments while bypassing primes
+    /// and shifts. In `Init`, primed, or shifted contexts the frame is scoped
+    /// to `LetScope::ExactFrame(cx.state_frame_id())` so expression-local LETs
+    /// share within one valuation while `Enumerator` assignments/backtracks
+    /// that advance `state_frame_id` never read or populate the outer frame.
+    pub(crate) fn let_env(&self, defs: &[DefId], env: &Env, cx: &Ctx) -> (Env, LetFrame) {
         let k = defs.iter().filter(|d| self.let_cacheable[d.idx()]).count();
         if k == 0 {
             return (env.clone(), LetFrame::new(None));
         }
-        let cells: Arc<[LetSlot]> = (0..k).map(|_| LetSlot::default()).collect();
+        let scope = if cx.can_memo_unprimed_env() { LetScope::UnprimedEnv } else { LetScope::ExactFrame(cx.state_frame_id()) };
+        let block = Arc::new(LetFrameBlock::new(scope, k));
         let out = env.bind_all(
             defs.iter()
                 .filter(|d| self.let_cacheable[d.idx()])
                 .enumerate()
-                .map(|(i, d)| (crate::env::let_cache_key(*d), Binding::LetCache(LetCell::Frame(Arc::downgrade(&cells), i as u32)))),
+                .map(|(i, d)| (crate::env::let_cache_key(*d), Binding::LetCache(LetCell::Frame(Arc::downgrade(&block), i as u32)))),
         );
-        (out, LetFrame::new(Some(cells)))
+        (out, LetFrame::new(Some(block)))
     }
 
     pub(crate) fn def_body(self: &Arc<Self>, d: DefId, env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {

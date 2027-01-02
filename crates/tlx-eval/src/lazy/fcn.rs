@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 use tlx_sema::hir::*;
 use tlx_value::{ops, LazyFcn, Value, ValueError};
 
-use crate::env::{let_cache_key, Binding, Env, LetCell, LetSlot};
+use crate::env::{let_cache_key, Binding, Env, LetCell, LetFrameBlock, LetScope};
 use crate::error::{EResult, EvalError};
 use crate::eval::{fn_domain, Ctx, Snap};
 use crate::interp::Interp;
@@ -386,16 +386,18 @@ impl LazyFcn for RecursiveFcn {
         }
         let ip = self.interp()?;
         // (The cache made here holds this function only while the body is
-        // evaluated: a value that captures the environment refers to it
-        // weakly, see `LetCell::Frame`.)
+        // evaluated, scoped to `self.snap`'s frozen `state_frame_id`: a value
+        // that captures the environment refers to it weakly, see
+        // `LetCell::Frame` and `LetScope::ExactFrame`.)
+        let cx = self.snap.ctx().lazy(keep_lazy);
         let me = if self.rebind { self.me.upgrade() } else { None };
-        let frame: Option<Arc<[LetSlot]>> = me.map(|me| Arc::new([LetSlot::with_strict(Value::LazyFcn(me))]) as _);
+        let frame: Option<Arc<LetFrameBlock>> =
+            me.map(|me| Arc::new(LetFrameBlock::single_strict(LetScope::ExactFrame(cx.state_frame_id()), Value::LazyFcn(me))));
         let env = match &frame {
-            Some(cell) => self.env.bind(let_cache_key(self.def), Binding::LetCache(LetCell::Frame(Arc::downgrade(cell), 0))),
+            Some(block) => self.env.bind(let_cache_key(self.def), Binding::LetCache(LetCell::Frame(Arc::downgrade(block), 0))),
             None => self.env.clone(),
         };
         let env = ip.bind_fn_args(&self.bounds, arg, &env).map_err(verr)?;
-        let cx = self.snap.ctx().lazy(keep_lazy);
         let v = ip.eval(&self.body, &env, &cx).map_err(verr)?;
         let stored_arg = ip.lazy_handles.detach_value(arg.clone());
         let stored_val = ip.lazy_handles.detach_value(v.clone());
