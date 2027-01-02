@@ -487,8 +487,9 @@ by the native tests only.
 
 Heavy loops are reduced under `cfg!(miri)` (same code paths, smaller scale) in `tlx-value`
 (`intern`, `arith_fp_fmt`, `order`, `ser`, and the `set_bound` union family), `tlx-live`
-(`normal`, `random`, `scale`, and `tlc`, whose 100,000-entry disjunction runs at 100 under Miri), `tlx-runtime` (`explore::levels` spin rounds and
-`explore::safepoint` task iterations), `explore::edges`, `fpset::bloom` and the `fpset` table tests.
+(`normal`, `random`, `scale`, and `tlc`, whose 100,000-entry disjunction runs at 100 under Miri), `tlx-runtime` (`explore::levels` spin rounds,
+`explore::safepoint` task iterations, and `explore::por`'s shard count, initial capacity and
+fill counts), `explore::edges`, `fpset::bloom` and the `fpset` table tests.
 The workflow also passes `--test-threads=1`: Miri emulates one CPU, so serializing the tests costs
 no wall time and bounds the peak memory of the guest threads (the deep-tableau regression held
 several GiB with the default thread count). Each Miri job has a 45-minute timeout, with the five

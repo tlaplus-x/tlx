@@ -37,11 +37,14 @@ use crate::model::{GcEvent, Model, PorSelection, TransitionPor, MAX_POR_ACTIONS}
 use crate::stats::{self, T};
 
 /// Number of independent hash shards in [`PorTable`].
-const NUM_SHARDS: usize = 64;
-/// Shift extracting the top 6 bits of a mixed 64-bit hash into `0..NUM_SHARDS`.
+///
+/// The test-sized shard geometry under Miri keeps the same growth and freeze
+/// paths cheap enough to execute on the sanitizer job.
+const NUM_SHARDS: usize = if cfg!(miri) { 4 } else { 64 };
+/// Shift extracting the top bits of a mixed 64-bit hash into `0..NUM_SHARDS`.
 const SHARD_SHIFT: u32 = 64 - NUM_SHARDS.trailing_zeros();
 /// Initial slot capacity of a lazily allocated shard (power of two).
-const INITIAL_SHARD_CAP: usize = 64;
+const INITIAL_SHARD_CAP: usize = if cfg!(miri) { 8 } else { 64 };
 
 /// Packed state flag: a `Task` for this `fp` is currently queued in `Frontier`.
 const FLAG_QUEUED: u64 = 1 << 0;
@@ -800,9 +803,10 @@ mod tests {
         let cap_bytes = 2 * INITIAL_SHARD_CAP * slot_size;
         let t = PorTable::new(cap_bytes);
         let full = full_action_mask(4);
+        let n: u64 = if cfg!(miri) { 64 } else { 5_000 };
 
         let mut froze = false;
-        for fp in 1u64..=5_000 {
+        for fp in 1u64..=n {
             let arr = t.record_arrival(fp, full, true);
             assert!(arr.enqueue, "every new fp must enqueue whether tracked or frozen");
             if arr.frozen_fallback {
@@ -823,13 +827,19 @@ mod tests {
     fn por_table_grows_shards_and_preserves_state() {
         let t = PorTable::new(usize::MAX);
         let full = full_action_mask(8);
-        // Insert enough entries to force multiple shard doublings.
-        for fp in 1u64..=8_000 {
+        // Insert enough entries to force multiple shard doublings. Under Miri
+        // the shards start smaller and the count is scaled to match.
+        let n: u64 = if cfg!(miri) { 128 } else { 8_000 };
+        for fp in 1u64..=n {
             let arr = t.record_arrival(fp, 0b0000_1111, true);
             assert!(arr.enqueue && !arr.is_closed);
         }
-        assert_eq!(t.len(), 8_000);
-        for fp in 1u64..=8_000 {
+        assert_eq!(t.len(), n as usize);
+        assert!(
+            t.slot_bytes() > NUM_SHARDS * INITIAL_SHARD_CAP * std::mem::size_of::<PorSlot>(),
+            "expected shards to grow past their initial capacity"
+        );
+        for fp in 1u64..=n {
             assert_eq!(t.claim_task(fp, full), Claim::Initial { to_run: 0b0000_1111, still_slept: 0b1111_0000 });
             let wake = t.record_arrival(fp, 0b0011_0000, false);
             assert!(wake.enqueue && wake.is_closed && wake.is_wakeup);
